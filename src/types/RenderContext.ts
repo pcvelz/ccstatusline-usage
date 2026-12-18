@@ -2,6 +2,7 @@ import type {
     BlockMetrics,
     SkillsMetrics
 } from '../types';
+import type { ApiBillingInfo } from '../utils/billing-cycle';
 import type { LlamaSwapData } from '../utils/llama-swap-types';
 
 import type { AccountEmailResult } from './AccountEmail';
@@ -92,6 +93,9 @@ export interface RenderContext {
 
     // Llama-swap slot data (populated by prefetch when llama-swap backend detected)
     llamaSwapData?: LlamaSwapData | null;
+
+    // API billing mode: the cycle's spend, budget and end (see billing-cycle.ts)
+    apiBilling?: ApiBillingInfo | null;
 
     // Called when a rendered line exceeds the available width, right before it
     // would be truncated, so the caller can re-flow widgets instead of cutting.

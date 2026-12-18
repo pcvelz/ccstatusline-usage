@@ -22,8 +22,16 @@ export interface SpendDayRecord {
     lastSeenAt: number;
 }
 
+/** API billing mode: per-day money spent (local day keys) and each session's last cumulative cost. */
+export interface SpendLedger {
+    days: Record<string, number>;
+    sessions: Record<string, { last: number; seenDay: string }>;
+}
+
 export interface DailyState {
     version: typeof STATE_VERSION;
+    /** Absent until API billing mode records its first cost. */
+    ledger?: SpendLedger;
     /** Keyed by the login's account, or its token fingerprint until the account is known, so accounts never mix. */
     spend: Record<string, SpendDayRecord>;
 }
@@ -81,6 +89,34 @@ function isSpendDayRecord(value: unknown): value is SpendDayRecord {
         && isFiniteNumber(entry.lastSeenAt);
 }
 
+function parseLedger(value: unknown): SpendLedger | undefined {
+    if (typeof value !== 'object' || value === null) {
+        return undefined;
+    }
+
+    const raw = value as { days?: unknown; sessions?: unknown };
+    if (typeof raw.days !== 'object' || raw.days === null || typeof raw.sessions !== 'object' || raw.sessions === null) {
+        return undefined;
+    }
+
+    const days: Record<string, number> = {};
+    for (const [day, amount] of Object.entries(raw.days)) {
+        if (isFiniteNumber(amount)) {
+            days[day] = amount;
+        }
+    }
+
+    const sessions: SpendLedger['sessions'] = {};
+    for (const [id, entry] of Object.entries(raw.sessions)) {
+        const session = entry as { last?: unknown; seenDay?: unknown } | null;
+        if (session && isFiniteNumber(session.last) && typeof session.seenDay === 'string') {
+            sessions[id] = { last: session.last, seenDay: session.seenDay };
+        }
+    }
+
+    return { days, sessions };
+}
+
 function emptyState(): DailyState {
     return { version: STATE_VERSION, spend: {} };
 }
@@ -93,7 +129,7 @@ export function readDailyState(deps: DailyStateDeps = defaultDeps): DailyState {
             return emptyState();
         }
 
-        const data = parsed as { version?: unknown; spend?: unknown };
+        const data = parsed as { version?: unknown; spend?: unknown; ledger?: unknown };
         if (data.version !== STATE_VERSION || typeof data.spend !== 'object' || data.spend === null) {
             return emptyState();
         }
@@ -105,7 +141,8 @@ export function readDailyState(deps: DailyStateDeps = defaultDeps): DailyState {
             }
         }
 
-        return { version: STATE_VERSION, spend };
+        const ledger = parseLedger(data.ledger);
+        return ledger ? { version: STATE_VERSION, spend, ledger } : { version: STATE_VERSION, spend };
     } catch {
         return emptyState();
     }

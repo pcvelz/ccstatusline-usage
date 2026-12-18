@@ -9,6 +9,7 @@ import {
     SESSION_UNDER_LIMIT_HIDEABLE_STATE
 } from '../widgets/shared/usage-display';
 
+import { isApiBilling } from './billing';
 import { observeExtraUsageSpend } from './daily-spend';
 import { getLastResponseAtMs } from './session-usage-history';
 import type { UsageData } from './usage';
@@ -416,6 +417,11 @@ export function extractUsageDataFromRateLimits(rateLimits: StatusJSON['rate_limi
 }
 
 export async function prefetchUsageDataIfNeeded(lines: WidgetItem[][], data?: StatusJSON): Promise<UsageData | null> {
+    // API-billed sessions have no plan limits to show and no usage fetch to make
+    if (isApiBilling()) {
+        return null;
+    }
+
     if (!hasUsageDependentWidgets(lines)) {
         return null;
     }

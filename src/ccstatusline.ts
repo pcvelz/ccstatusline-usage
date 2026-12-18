@@ -9,6 +9,8 @@ import {
     getVisibleText,
     replaceSpacesForOutput
 } from './utils/ansi';
+import { isApiBilling } from './utils/billing';
+import { resolveApiBilling } from './utils/billing-cycle';
 import { prefetchClaudeStatusIfNeeded } from './utils/claude-service-status';
 import { updateColorMap } from './utils/colors';
 import { renderCompactOutput } from './utils/compact-renderer';
@@ -169,6 +171,8 @@ async function renderMultipleLines(data: StatusJSON, rawData: Record<string, unk
             includeSessionName: hasSessionNameWidget
         })
         : Promise.resolve(null);
+    // Once per render, not per widget
+    const apiBilling = isApiBilling() ? resolveApiBilling(settings, data.session_id, data.cost?.total_cost_usd) : null;
     const [transcriptAnalysis, usageData, claudeStatusData, llamaSwapData, accountEmail] = await Promise.all([
         transcriptAnalysisPromise,
         prefetchUsageDataIfNeeded(lines, data),
@@ -246,7 +250,8 @@ async function renderMultipleLines(data: StatusJSON, rawData: Record<string, unk
         gitCacheTtlSeconds,
         customCommandCacheTtlSeconds,
         gitReviewNeedsChecks: lines.some(line => line.some(item => item.type === 'git-ci-status')),
-        llamaSwapData
+        llamaSwapData,
+        apiBilling
     };
 
     // Always pre-render all widgets once (for efficiency)

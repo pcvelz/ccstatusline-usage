@@ -129,6 +129,9 @@ export const SettingsSchema = z.object({
     // Decimal places shown on the Weekly widget (1 or 2). Truncated, never rounded.
     // Any other value falls back to 1 instead of invalidating the whole settings file.
     weeklyEstimateDecimals: z.union([z.literal(1), z.literal(2)]).catch(1),
+    // API billing mode (CCSTATUSLINE_BILLING=api): the monthly budget the Weekly
+    // widget's bar measures spend against. Overrides the plan tier's default.
+    apiBilling: z.object({ monthlyBudgetUsd: z.number().positive().optional() }).optional(),
     powerline: PowerlineConfigSchema.default({
         enabled: false,
         separators: ['\uE0B0'],

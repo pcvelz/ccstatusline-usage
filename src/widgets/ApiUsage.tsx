@@ -9,6 +9,7 @@ import type {
     WidgetEditorProps,
     WidgetItem
 } from '../types/Widget';
+import { isApiBilling } from '../utils/billing';
 import { getContextWindowMetrics } from '../utils/context-window';
 import { observeFiveHourPlan } from '../utils/five-hour-plan';
 import { formatTokens } from '../utils/format-tokens';
@@ -28,6 +29,11 @@ import {
     LOCALE_EDITOR_ACTION,
     renderUsageLocaleEditor
 } from './shared/locale-editor';
+import {
+    formatCycleRemaining,
+    formatMonthSpend,
+    formatSpendValue
+} from './shared/spend-format';
 import {
     TIMEZONE_EDITOR_ACTION,
     renderUsageTimezoneEditor
@@ -159,7 +165,7 @@ function cycleFiveHourMode(item: WidgetItem): WidgetItem {
 
 export class SessionUsageWidget implements Widget {
     getDefaultColor(): string { return 'brightBlue'; }
-    getDescription(): string { return 'Shows daily/session API usage percentage'; }
+    getDescription(): string { return 'Shows daily/session API usage percentage. In API billing mode (CCSTATUSLINE_BILLING=api): this session\'s cost; it counts only Claude Code sessions where ccstatusline renders'; }
     getDisplayName(): string { return 'Session Usage'; }
     getCategory(): string { return 'API Usage'; }
 
@@ -175,9 +181,15 @@ export class SessionUsageWidget implements Widget {
         return [{ key: 'a', label: '(a)uto/show/hide', action: CYCLE_FIVE_HOUR_MODE_ACTION }];
     }
 
-    render(item: WidgetItem, context: RenderContext, _settings: Settings): string | null {
+    render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
         if (context.isPreview)
             return 'Session: [███░░░░░░░░░░░░] 20%';
+
+        // API-billed: the session's cost stands in for the plan bar
+        if (isApiBilling()) {
+            const cost = context.data?.cost?.total_cost_usd;
+            return cost === undefined ? null : formatSpendValue(item, context, settings, 'Session', 'S', cost);
+        }
 
         const data = context.usageData ?? {};
         if (data.error)
@@ -223,7 +235,7 @@ export class SessionUsageWidget implements Widget {
 // Weekly Usage Widget
 export class WeeklyUsageWidget implements Widget {
     getDefaultColor(): string { return 'brightBlue'; }
-    getDescription(): string { return 'Shows weekly API usage percentage'; }
+    getDescription(): string { return 'Shows weekly API usage percentage. In API billing mode (CCSTATUSLINE_BILLING=api): this billing month\'s spend against its budget. It counts only the API spend of Claude Code sessions where ccstatusline renders; use of the same key elsewhere (scripts, SDK apps, headless claude -p) is not seen'; }
     getDisplayName(): string { return 'Weekly Usage'; }
     getCategory(): string { return 'API Usage'; }
 
@@ -231,9 +243,14 @@ export class WeeklyUsageWidget implements Widget {
         return { displayText: this.getDisplayName() };
     }
 
-    render(_item: WidgetItem, context: RenderContext, settings: Settings): string | null {
+    render(item: WidgetItem, context: RenderContext, settings: Settings): string | null {
         if (context.isPreview)
             return 'Weekly: [██░░░░░░░░░░░░░] 12%';
+
+        // API-billed: the billing cycle's spend against its budget replaces the weekly limit
+        if (isApiBilling()) {
+            return context.apiBilling ? formatMonthSpend(item, context, settings, context.apiBilling) : null;
+        }
 
         const data = context.usageData ?? {};
         // A valid weekly value renders even when the same response carries an error
@@ -277,7 +294,7 @@ export class WeeklyUsageWidget implements Widget {
 // Reset Timer Widget — shows extra usage spending when weekly limit is reached, otherwise reset timer
 export class ResetTimerWidget implements Widget {
     getDefaultColor(): string { return 'brightBlue'; }
-    getDescription(): string { return 'Shows extra usage spending or time until limit reset'; }
+    getDescription(): string { return 'Shows extra usage spending or time until limit reset. In API billing mode (CCSTATUSLINE_BILLING=api): time left in the billing month'; }
     getDisplayName(): string { return 'Reset Timer'; }
     getCategory(): string { return 'API Usage'; }
 
@@ -288,6 +305,11 @@ export class ResetTimerWidget implements Widget {
     render(_item: WidgetItem, context: RenderContext, _settings: Settings): string | null {
         if (context.isPreview)
             return '4:30 hr';
+
+        // API-billed: time left in the billing cycle
+        if (isApiBilling()) {
+            return context.apiBilling ? formatCycleRemaining(context.apiBilling.cycleEndMs - Date.now()) : null;
+        }
 
         const data = context.usageData ?? {};
         if (data.error)

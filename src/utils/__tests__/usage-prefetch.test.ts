@@ -63,6 +63,27 @@ describe('usage prefetch', () => {
         vi.useRealTimers();
     });
 
+    it('returns null and calls no provider in API billing mode', async () => {
+        const previousBilling = process.env.CCSTATUSLINE_BILLING;
+        process.env.CCSTATUSLINE_BILLING = 'api';
+        try {
+            const lines = makeLines([
+                { id: '1', type: 'session-usage' },
+                { id: '2', type: 'weekly-usage' }
+            ]);
+            const data = { rate_limits: { five_hour: { used_percentage: 23, resets_at: 1 } } } as StatusJSON;
+
+            expect(await prefetchUsageDataIfNeeded(lines, data)).toBeNull();
+            expect(mockFetchUsage).not.toHaveBeenCalled();
+        } finally {
+            if (previousBilling === undefined) {
+                delete process.env.CCSTATUSLINE_BILLING;
+            } else {
+                process.env.CCSTATUSLINE_BILLING = previousBilling;
+            }
+        }
+    });
+
     it.each([
         {
             expected: true,
