@@ -13,6 +13,7 @@ import type {
     SlotCounters,
     SlotWord
 } from './llama-swap-types';
+import { isSplashSession } from './splash';
 
 /** How long the last real rate keeps showing while the slot reports
  *  is_processing and its counters have not moved (menu bar: 30s, sized for
@@ -30,11 +31,12 @@ export const FLAT_WINDOW_MS = 60_000;
 /**
  * The ONE backend gate: the session's own ANTHROPIC_BASE_URL points at a
  * llama-swap port (the full tier-port array below - any of them serves the
- * same control plane), or LLAMA_SWAP_URL is set explicitly. A loopback URL
- * on any OTHER port (a local relay for a remote provider, say) is NOT
- * llama-swap and must not gate in, even when llama-swap happens to run on
- * the same box. Model-ID sniffing is deliberately not used: model names and
- * internal aliases are deployment-specific and drift.
+ * same control plane), LLAMA_SWAP_URL is set explicitly, or a live local
+ * Splash front serves the session (isSplashSession). A loopback URL on any
+ * OTHER port (a local relay for a remote provider, say) is NOT llama-swap
+ * and must not gate in, even when llama-swap happens to run on the same
+ * box. Model-ID sniffing is deliberately not used: model names and internal
+ * aliases are deployment-specific and drift.
  */
 function loopbackOrigin(url: string | undefined): string | null {
     if (!url)
@@ -58,6 +60,8 @@ export const LLAMA_SWAP_FALLBACK_PORTS = [8001, 8002, 8003];
 
 export function isLlamaSwapBackend(_context: RenderContext): boolean {
     if (process.env.LLAMA_SWAP_URL)
+        return true;
+    if (isSplashSession())
         return true;
     const origin = loopbackOrigin(process.env.ANTHROPIC_BASE_URL);
     const port = origin ? originPort(origin) : null;

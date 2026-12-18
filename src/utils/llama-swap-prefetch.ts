@@ -18,6 +18,9 @@
  * Every fallback-sourced lane is tagged source: 'fallback' so a widget or a
  * future debug reading can tell which path served it.
  *
+ * SPLASH: behind a live local Splash front (isSplashSession) neither
+ * endpoint exists; prefetchSplashLane reads the front's /metrics instead.
+ *
  * Cross-render state (rate samples, last live readout) persists under
  * ~/.cache/ccstatusline/llama-swap/ - the status line is a fresh process per
  * render, so the menu bar's in-memory holds live there.
@@ -52,6 +55,16 @@ import {
     parseSessionStateBody
 } from './session-state';
 import type { SessionStateBody } from './session-state-types';
+import { isSplashSession } from './splash';
+import type {
+    SplashMetricsSample,
+    SplashRate
+} from './splash-metrics';
+import {
+    computeSplashRate,
+    fetchSplashMetricsText,
+    parseSplashMetrics
+} from './splash-metrics';
 
 const FETCH_TIMEOUT_MS = 1200;
 
@@ -70,6 +83,8 @@ const TURN_HOLD_MS = 60_000;
 
 interface PersistedState {
     samples: Record<string, LaneSample>;
+    /** Splash /metrics baselines, keyed by session id like samples. */
+    splashSamples: Record<string, SplashMetricsSample>;
     lastLane: Record<string, LaneReadout>;
 }
 
@@ -97,6 +112,10 @@ export async function prefetchLlamaSwapData(
         return null;
 
     const now = Date.now();
+
+    if (isSplashSession())
+        return prefetchSplashLane(sessionId, data, now);
+
     const sessionState = await fetchSessionsState(base, now);
     if (sessionState)
         return resolveContractLane(sessionState, sessionId, now);
@@ -156,18 +175,7 @@ async function prefetchLlamaSwapDataFallback(
     // current_usage (which is the session's own accounting).
     // current_usage can be a number or an object with token breakdown
     // (same shape the C: bar unwraps in ApiUsage ContextBarWidget).
-    let sessionContext: number | null = null;
-    const rawUsage = data?.context_window?.current_usage;
-    if (typeof rawUsage === 'number' && Number.isFinite(rawUsage) && rawUsage >= 0) {
-        sessionContext = rawUsage;
-    } else if (rawUsage && typeof rawUsage === 'object') {
-        const u = rawUsage as Record<string, unknown>;
-        const sum = (Number(u.input_tokens) || 0)
-            + (Number(u.output_tokens) || 0)
-            + (Number(u.cache_creation_input_tokens) || 0)
-            + (Number(u.cache_read_input_tokens) || 0);
-        sessionContext = Number.isFinite(sum) && sum >= 0 ? sum : null;
-    }
+    const sessionContext = sessionContextFromData(data);
 
     let lane: LaneReadout;
     if (entry) {
@@ -192,6 +200,59 @@ async function prefetchLlamaSwapDataFallback(
         lane = heldOrNone(state.lastLane[sessionId], sessionId, now, 'fallback');
     }
 
+    writeState(sessionId, state);
+    return { lane, fetched: true };
+}
+
+/** The session's own current context (what the C: bar shows); current_usage
+ *  is a number or a token breakdown object. */
+function sessionContextFromData(data: StatusJSON | undefined): number | null {
+    const rawUsage = data?.context_window?.current_usage;
+    if (typeof rawUsage === 'number' && Number.isFinite(rawUsage) && rawUsage >= 0) {
+        return rawUsage;
+    }
+    if (rawUsage && typeof rawUsage === 'object') {
+        const u = rawUsage as Record<string, unknown>;
+        const sum = (Number(u.input_tokens) || 0)
+            + (Number(u.output_tokens) || 0)
+            + (Number(u.cache_creation_input_tokens) || 0)
+            + (Number(u.cache_read_input_tokens) || 0);
+        return Number.isFinite(sum) && sum >= 0 ? sum : null;
+    }
+    return null;
+}
+
+/**
+ * Splash front: no session contract and no slots, one engine for the box.
+ * The /metrics decode counters, diffed between renders, fill the same
+ * LaneReadout the widgets render, so every Splash session shows the same
+ * word and rate. Unreadable metrics read UNKNOWN, never a made-up state.
+ */
+async function prefetchSplashLane(
+    sessionId: string,
+    data: StatusJSON | undefined,
+    now: number
+): Promise<LlamaSwapData> {
+    const state = readState(sessionId);
+    const text = await fetchSplashMetricsText();
+    const sample = text === null ? null : parseSplashMetrics(text, now);
+    let rate: SplashRate = { word: 'UNKNOWN', tokensPerSecond: null };
+    if (sample) {
+        rate = computeSplashRate(state.splashSamples[sessionId], sample);
+        state.splashSamples[sessionId] = sample;
+    }
+
+    const lane: LaneReadout = {
+        sessionId,
+        word: rate.word,
+        model: '',
+        contextUsed: null,
+        contextTotal: sessionContextFromData(data),
+        tokensPerSecond: rate.tokensPerSecond,
+        at: now,
+        source: 'fallback'
+    };
+    state.lastLane[sessionId] = lane;
     writeState(sessionId, state);
     return { lane, fetched: true };
 }
@@ -241,10 +302,11 @@ function readState(sessionId: string): PersistedState {
         const parsed = JSON.parse(raw) as Partial<PersistedState>;
         return {
             samples: parsed.samples ?? {},
+            splashSamples: parsed.splashSamples ?? {},
             lastLane: parsed.lastLane ?? {}
         };
     } catch {
-        return { samples: {}, lastLane: {} };
+        return { samples: {}, splashSamples: {}, lastLane: {} };
     }
 }
 
