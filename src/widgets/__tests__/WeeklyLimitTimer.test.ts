@@ -92,6 +92,13 @@ describe.each(TIMERS)('$name', (timer) => {
         expect(render(COMPACT, usage(72))).toBe(`${timer.compactLabel}1d 22h`);
     });
 
+    it('hides when weeklyPeriod is month even with a limit forecast inside 3 days', () => {
+        const threeDaysAhead = new Date(NOW + 3 * DAY).toISOString();
+        const context: RenderContext = { usageData: { ...timer.usage(90, threeDaysAhead), weeklyPeriod: 'month' } };
+
+        expect(render(ITEM, context)).toBeNull();
+    });
+
     it('shows the compact form with days and hours only', () => {
         expect(render(COMPACT, usage(72))).toBe(`${timer.compactLabel}1d 22h`);
     });

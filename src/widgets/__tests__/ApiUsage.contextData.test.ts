@@ -243,6 +243,28 @@ describe('ResetTimerWidget — reads from context.usageData', () => {
         expect(result).toMatch(/^2:(29|30) hr$/);
     });
 
+    it('shows the session timer for a monthly period even with weekly at 100% and extra usage on', () => {
+        installLegacyCacheMock({ extraUsageEnabled: true });
+
+        const sessionResetAt = new Date(Date.now() + (2 * 60 + 30) * 60 * 1000).toISOString();
+        const weeklyResetAt = new Date(Date.now() + 10 * 3600_000).toISOString();
+        const result = new ResetTimerWidget().render(
+            BASE_ITEM,
+            makeContext({
+                weeklyUsage: 100,
+                weeklyPeriod: 'month',
+                sessionResetAt,
+                weeklyResetAt,
+                extraUsageEnabled: true,
+                extraUsageLimit: 2000,
+                extraUsageUsed: 500
+            }),
+            DEFAULT_SETTINGS
+        );
+
+        expect(result).toMatch(/^2:(29|30) hr$/);
+    });
+
     it('does NOT render extra-usage for a Sonnet [1m] model when weekly is below 100% (no model charges extra anymore)', () => {
         installLegacyCacheMock({ extraUsageEnabled: false });
 

@@ -151,6 +151,14 @@ describe('WeeklyResetTimerWidget', () => {
         expect(render(widget, { id: 'weekly-reset', type: 'weekly-reset-timer', metadata: { display: 'progress' } }, { usageData: {} })).toBe('Weekly Reset [Loading]');
     });
 
+    it('returns null rather than loading or a 7-day window when weeklyPeriod is month', () => {
+        const widget = new WeeklyResetTimerWidget();
+        mockResolveWeeklyUsageWindow.mockReturnValue(null);
+
+        expect(render(widget, { id: 'weekly-reset', type: 'weekly-reset-timer' }, { usageData: { weeklyUsage: 30, weeklyPeriod: 'month' } })).toBeNull();
+        expect(mockResolveWeeklyUsageWindow).not.toHaveBeenCalled();
+    });
+
     it('declares the no-data hideable state', () => {
         expect(new WeeklyResetTimerWidget().getHideableStates().map(state => state.key)).toEqual(['no-data']);
     });

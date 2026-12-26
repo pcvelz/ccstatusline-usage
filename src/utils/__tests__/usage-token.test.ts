@@ -216,7 +216,7 @@ describe('getUsageToken', () => {
             }
 
             if (args[0] === 'find-generic-password' && args[2] === 'Claude Code-credentials') {
-                throw new Error('missing exact credential');
+                throw Object.assign(new Error('missing exact credential'), { status: 44 });
             }
 
             if (args[0] === 'dump-keychain') {
@@ -247,7 +247,7 @@ describe('getUsageToken', () => {
             }
 
             if (args[0] === 'find-generic-password' && args[2] === 'Claude Code-credentials') {
-                throw new Error('missing exact credential');
+                throw Object.assign(new Error('missing exact credential'), { status: 44 });
             }
 
             if (args[0] === 'dump-keychain') {
@@ -286,7 +286,7 @@ describe('getUsageToken', () => {
             }
 
             if (args[0] === 'find-generic-password' && args[2] === 'Claude Code-credentials') {
-                throw new Error('missing exact credential');
+                throw Object.assign(new Error('missing exact credential'), { status: 44 });
             }
 
             if (args[0] === 'dump-keychain') {
@@ -324,7 +324,8 @@ describe('getUsageToken', () => {
                 return dump;
             }
 
-            throw new Error('security timed out');
+            // A missing item for each lookup: the chain must reach the dump and the hashed candidate
+            throw Object.assign(new Error('security item not found'), { status: 44 });
         });
 
         expect(getUsageToken()).toBeNull();
@@ -381,7 +382,7 @@ describe('getUsageToken', () => {
             }
 
             if (args[0] === 'find-generic-password' && args[2] === 'Claude Code-credentials') {
-                throw new Error('missing exact credential');
+                throw Object.assign(new Error('missing exact credential'), { status: 44 });
             }
 
             if (args[0] === 'dump-keychain') {
@@ -465,7 +466,7 @@ describe('getUsageToken', () => {
         mockCredentialsFile(makeTokenPayload('file-token', 'file-refresh-token'));
         mockedExecFileSync.mockImplementation((command: string, args?: string[]) => {
             if (command === 'security' && args?.[0] === 'find-generic-password' && args[2] === configDirService) {
-                throw new Error('missing profile credential');
+                throw Object.assign(new Error('missing profile credential'), { status: 44 });
             }
 
             throw new Error(`Unexpected security args: ${args?.join(' ')}`);

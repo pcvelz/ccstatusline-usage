@@ -195,9 +195,13 @@ export class WeeklyPaceWidget implements Widget {
         const data = context.usageData;
         if (!data)
             return null;
-        if (data.error)
-            return getUsageErrorMessage(data.error);
+        // Monthly quotas do not fit the 7-day pace math; hide rather than mislead.
+        if (data.weeklyPeriod === 'month')
+            return null;
         if (!hasTrustworthyPaceUsage(data, source)) {
+            // The error only stands in for the missing pace; a valid value renders beside it
+            if (data.error)
+                return getUsageErrorMessage(data.error);
             // The overall bucket has always hidden itself when weekly usage is
             // missing; only the per-model sources, which a user picks
             // deliberately, say so instead of vanishing.

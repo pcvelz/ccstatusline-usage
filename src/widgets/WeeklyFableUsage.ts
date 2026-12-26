@@ -86,9 +86,10 @@ export class WeeklyFableUsageWidget implements Widget {
             return null;
         // Accounts that never used Fable get no Fable limit from the API. When
         // the core usage windows did arrive, that absence means "no usage yet",
-        // so show 0.0% instead of hiding the widget for light users (#7).
+        // so show 0.0% instead of hiding the widget for light users (#7). A response
+        // with an error is no evidence of zero usage, so it takes the error branch below.
         const fableUsage = data.weeklyFableUsage
-            ?? (data.sessionUsage !== undefined || data.weeklyUsage !== undefined ? 0 : undefined);
+            ?? (!data.error && (data.sessionUsage !== undefined || data.weeklyUsage !== undefined) ? 0 : undefined);
         if (fableUsage === undefined) {
             if (data.error) {
                 return isHidden(item, USAGE_NO_DATA_HIDEABLE_STATE.key)

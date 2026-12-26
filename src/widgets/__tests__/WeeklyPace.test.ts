@@ -97,8 +97,18 @@ describe('WeeklyPaceWidget', () => {
         expect(render({ usageData: { error: 'timeout' } })).toBe('[Timeout]');
     });
 
+    it('shows the pace when the weekly value is present alongside an error', () => {
+        mockResolveWeeklyPaceWindow.mockReturnValue(makeWindow(50));
+        expect(render({ usageData: { weeklyUsage: 50, error: 'rate-limited' } })).toMatch(/^D4\/7:/);
+    });
+
     it('returns null when weeklyUsage is undefined', () => {
         expect(render({ usageData: {} })).toBeNull();
+    });
+
+    it('hides when the weekly fields hold a monthly period', () => {
+        mockResolveWeeklyPaceWindow.mockReturnValue(makeWindow(50));
+        expect(render({ usageData: { weeklyUsage: 30, weeklyPeriod: 'month' } })).toBeNull();
     });
 
     it('returns null when weekly window cannot be resolved', () => {

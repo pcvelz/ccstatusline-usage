@@ -116,6 +116,91 @@ describe('parseKimiUsageResponse', () => {
         expect(result?.weeklyResetAt).toBe('2026-11-02T10:38:21.579139Z');
     });
 
+    it('falls back to limit_month_total for weekly usage when limit_7d is absent', () => {
+        const result = parseKimiUsageResponse(JSON.stringify({
+            usage: { limit: '100', remaining: '100', resetTime: '2026-12-28T10:38:21Z' },
+            usages: {
+                limit_5h: { used_ratio: 0.1028, reset_time: '2026-12-25T13:38:21Z' },
+                limit_month_total: { used_ratio: 0.1087, reset_time: '2027-01-15T10:39:17Z' },
+                limit_month_code: { used_ratio: 0.05, reset_time: '2027-01-10T10:39:17Z' }
+            }
+        }));
+
+        expect(result?.sessionUsage).toBeCloseTo(10.28, 10);
+        expect(result?.weeklyUsage).toBeCloseTo(10.87, 10);
+        expect(result?.weeklyResetAt).toBe('2027-01-15T10:39:17Z');
+        expect(result?.weeklyPeriod).toBe('month');
+    });
+
+    it('prefers limit_7d over limit_month_total when both are present', () => {
+        const result = parseKimiUsageResponse(JSON.stringify({
+            usages: {
+                limit_5h: { used_ratio: 0.1028, reset_time: '2026-12-25T13:38:21Z' },
+                limit_7d: { used_ratio: 0.2, reset_time: '2026-12-28T10:38:21Z' },
+                limit_month_total: { used_ratio: 0.1087, reset_time: '2027-01-15T10:39:17Z' }
+            }
+        }));
+
+        expect(result?.weeklyUsage).toBeCloseTo(20, 10);
+        expect(result?.weeklyResetAt).toBe('2026-12-28T10:38:21Z');
+        expect(result?.weeklyPeriod).toBeUndefined();
+    });
+
+    it('falls back to the monthly window when limit_7d has a null used_ratio', () => {
+        const result = parseKimiUsageResponse(JSON.stringify({
+            usage: { limit: '100', used: '50', resetTime: '2026-12-28T10:38:21Z' },
+            usages: {
+                limit_5h: { used_ratio: 0.1028, reset_time: '2026-12-25T13:38:21Z' },
+                limit_7d: { used_ratio: null, reset_time: '2026-12-28T10:38:21Z' },
+                limit_month_total: { used_ratio: 0.3, reset_time: '2027-01-15T10:39:17Z' }
+            }
+        }));
+
+        expect(result?.weeklyUsage).toBeCloseTo(30, 10);
+        expect(result?.weeklyResetAt).toBe('2027-01-15T10:39:17Z');
+        expect(result?.weeklyPeriod).toBe('month');
+    });
+
+    it('takes usage and reset from the same chosen window without borrowing detail resetTime', () => {
+        const result = parseKimiUsageResponse(JSON.stringify({
+            usage: { limit: '100', used: '80', resetTime: '2026-12-28T10:38:21Z' },
+            usages: {
+                limit_5h: { used_ratio: 0.1028, reset_time: '2026-12-25T13:38:21Z' },
+                limit_month_code: { used_ratio: 0.25 }
+            }
+        }));
+
+        expect(result?.weeklyUsage).toBeCloseTo(25, 10);
+        expect(result?.weeklyResetAt).toBeUndefined();
+        expect(result?.weeklyPeriod).toBe('month');
+    });
+
+    it('uses the detail fallback without weeklyPeriod when no window has a valid ratio', () => {
+        const result = parseKimiUsageResponse(JSON.stringify({
+            usage: { limit: '100', used: '80', resetTime: '2026-12-28T10:38:21Z' },
+            usages: {
+                limit_5h: { used_ratio: 0.1028, reset_time: '2026-12-25T13:38:21Z' },
+                limit_7d: { used_ratio: null, reset_time: '2026-12-28T10:38:21Z' },
+                limit_month_total: { reset_time: '2027-01-15T10:39:17Z' }
+            }
+        }));
+
+        expect(result?.weeklyUsage).toBeCloseTo(80, 10);
+        expect(result?.weeklyResetAt).toBe('2026-12-28T10:38:21Z');
+        expect(result?.weeklyPeriod).toBeUndefined();
+    });
+
+    it('leaves weeklyUsage undefined when only limit_5h is present', () => {
+        const result = parseKimiUsageResponse(JSON.stringify({
+            usage: { limit: '100', remaining: '100', resetTime: '2026-12-28T10:38:21Z' },
+            usages: { limit_5h: { used_ratio: 0.1028, reset_time: '2026-12-25T13:38:21Z' } }
+        }));
+
+        expect(result?.sessionUsage).toBeCloseTo(10.28, 10);
+        expect(result?.weeklyUsage).toBeUndefined();
+        expect(result?.weeklyResetAt).toBe('2026-12-28T10:38:21Z');
+    });
+
     it('rejects malformed JSON and responses without usage windows', () => {
         expect(parseKimiUsageResponse('{')).toBeNull();
         expect(parseKimiUsageResponse('{}')).toBeNull();
@@ -156,6 +241,28 @@ describe('Kimi usage provider', () => {
         expect(result.weeklyUsage).toBeCloseTo(10.17, 10);
         expect(server.requests).toHaveLength(1);
         expect(fs.readdirSync(cacheDir)).toEqual([expect.stringMatching(/^kimi-usage-[a-f0-9]{16}\.json$/)]);
+    });
+
+    it('preserves weeklyPeriod month across a disk cache round trip', async () => {
+        const monthlyResponse = {
+            usage: { limit: '100', used: '30', resetTime: '2026-12-28T10:38:21Z' },
+            usages: {
+                limit_5h: { used_ratio: 0.1028, reset_time: '2026-12-25T13:38:21Z' },
+                limit_month_total: { used_ratio: 0.3014, reset_time: '2027-01-15T10:39:17Z' }
+            }
+        };
+        const cacheDir = createCacheDir();
+        const server = await startServer((_request, response) => { respondJson(response, 200, monthlyResponse); });
+        const config = { baseUrl: server.baseUrl, apiKey: 'secret', cacheDir };
+
+        const fresh = await createKimiProvider(config).fetchUsage();
+        const cached = await createKimiProvider(config).fetchUsage();
+
+        expect(fresh.weeklyPeriod).toBe('month');
+        expect(cached.weeklyPeriod).toBe('month');
+        expect(cached.weeklyUsage).toBeCloseTo(30.14, 10);
+        expect(cached.weeklyResetAt).toBe('2027-01-15T10:39:17Z');
+        expect(server.requests).toHaveLength(1);
     });
 
     it('scopes disk caches by CLAUDE_CONFIG_DIR', async () => {

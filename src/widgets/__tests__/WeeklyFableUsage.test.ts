@@ -126,3 +126,27 @@ describe('WeeklyFableUsageWidget', () => {
         usageValue: 42.06
     });
 });
+
+describe('WeeklyFableUsageWidget with an error alongside the usage windows', () => {
+    const item: WidgetItem = { id: 'weekly-fable', type: 'weekly-fable-usage' };
+
+    it('shows the error when no Fable value arrived', () => {
+        expect(render(new WeeklyFableUsageWidget(), item, { usageData: { error: 'rate-limited' } })).toBe('[Rate limited]');
+    });
+
+    it('shows the error rather than a false 0.0% when only the core windows arrived', () => {
+        expect(render(new WeeklyFableUsageWidget(), item, { usageData: { sessionUsage: 5, error: 'rate-limited' } })).toBe('[Rate limited]');
+    });
+
+    it('shows the Fable value when the same response carries an error', () => {
+        const widget = new WeeklyFableUsageWidget();
+        const withError = render(widget, item, { usageData: { weeklyFableUsage: 20, error: 'rate-limited' } });
+
+        expect(withError).toContain('20.0%');
+        expect(withError).toBe(render(widget, item, { usageData: { weeklyFableUsage: 20 } }));
+    });
+
+    it('keeps 0.0% for a light user without an error', () => {
+        expect(render(new WeeklyFableUsageWidget(), item, { usageData: { sessionUsage: 5 } })).toContain('0.0%');
+    });
+});

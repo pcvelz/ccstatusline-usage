@@ -47,7 +47,9 @@ const KimiResponseSchema = z.looseObject({
     })).nullable().optional(),
     usages: z.looseObject({
         limit_5h: KimiRatioWindowSchema,
-        limit_7d: KimiRatioWindowSchema
+        limit_7d: KimiRatioWindowSchema,
+        limit_month_total: KimiRatioWindowSchema,
+        limit_month_code: KimiRatioWindowSchema
     }).nullable().optional()
 });
 
@@ -56,6 +58,7 @@ const CachedKimiUsageSchema = z.looseObject({
     sessionResetAt: z.string().optional(),
     weeklyUsage: z.number().optional(),
     weeklyResetAt: z.string().optional(),
+    weeklyPeriod: z.literal('month').optional(),
     provider: z.literal('kimi').optional(),
     tokenHash: z.string().optional()
 });
@@ -106,12 +109,24 @@ export function parseKimiUsageResponse(rawJson: string): UsageData | null {
         limit.window?.duration === 300 && limit.window.timeUnit === 'TIME_UNIT_MINUTE'
     ))?.detail;
     const sessionWindow = parsed.usages?.limit_5h;
-    const weeklyWindow = parsed.usages?.limit_7d;
+    // Newer kimi-code backends report monthly windows instead of limit_7d; fall back to them for the weekly widget.
+    // Pick the first window with a usable ratio so usage and reset always come from the same window.
+    const weeklyCandidates = [
+        { window: parsed.usages?.limit_7d, period: undefined },
+        { window: parsed.usages?.limit_month_total, period: 'month' },
+        { window: parsed.usages?.limit_month_code, period: 'month' }
+    ] as const;
+    const chosenWeekly = weeklyCandidates.find(({ window }) => ratioPercentage(window?.used_ratio) !== undefined);
     const data: UsageData = {
         sessionUsage: ratioPercentage(sessionWindow?.used_ratio) ?? detailPercentage(sessionFallback),
         sessionResetAt: sessionWindow?.reset_time ?? sessionFallback?.resetTime ?? undefined,
-        weeklyUsage: ratioPercentage(weeklyWindow?.used_ratio) ?? detailPercentage(parsed.usage),
-        weeklyResetAt: weeklyWindow?.reset_time ?? parsed.usage?.resetTime ?? undefined,
+        weeklyUsage: chosenWeekly
+            ? ratioPercentage(chosenWeekly.window?.used_ratio)
+            : detailPercentage(parsed.usage),
+        weeklyResetAt: chosenWeekly
+            ? (chosenWeekly.window?.reset_time ?? undefined)
+            : (parsed.usage?.resetTime ?? undefined),
+        weeklyPeriod: chosenWeekly?.period,
         provider: 'kimi'
     };
 
@@ -227,6 +242,7 @@ export function createKimiProvider(config: KimiProviderConfig): UsageProvider {
                     sessionResetAt: result.data.sessionResetAt,
                     weeklyUsage: result.data.weeklyUsage,
                     weeklyResetAt: result.data.weeklyResetAt,
+                    weeklyPeriod: result.data.weeklyPeriod,
                     provider: 'kimi'
                 },
                 fetchedAtMs: fs.statSync(cacheFile).mtimeMs

@@ -63,7 +63,7 @@ describe('getUsageToken dump-keychain behavior', () => {
             }
 
             if (args[0] === 'find-generic-password' && args[2] === 'Claude Code-credentials') {
-                throw new Error('missing exact credential');
+                throw Object.assign(new Error('missing exact credential'), { status: 44 });
             }
 
             if (args[0] === 'dump-keychain') {

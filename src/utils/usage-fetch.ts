@@ -34,7 +34,7 @@ const CACHE_DIR = path.join(os.homedir(), '.cache', 'ccstatusline');
 // Use the effective directory for file identity, independently of the raw
 // environment value Claude Code uses to name Keychain services. Shared legacy
 // files are left untouched: their cache/lock cannot be assigned to a profile.
-function getUsageFilePath(suffix: 'json' | 'lock' | 'credentials.lock'): string {
+function getUsageFilePath(suffix: 'json' | 'lock' | 'credentials.lock' | 'sampler'): string {
     const configDir = path.resolve(getClaudeConfigDir());
     const configHash = createHash('sha256').update(configDir).digest('hex').slice(0, 16);
     return path.join(CACHE_DIR, `usage-${configHash}.${suffix}`);
@@ -42,6 +42,14 @@ function getUsageFilePath(suffix: 'json' | 'lock' | 'credentials.lock'): string 
 const CACHE_MAX_AGE = 180; // seconds
 const LOCK_MAX_AGE = 30;   // rate limit: only try API once per 30 seconds
 const DEFAULT_RATE_LIMIT_BACKOFF = 300; // seconds
+// Consecutive 429s double the backoff from DEFAULT_RATE_LIMIT_BACKOFF up to this cap;
+// a longer Retry-After from the server is still honoured.
+const MAX_RATE_LIMIT_BACKOFF = 900; // seconds
+// The sampler writes a heartbeat on every tick, so a render can trust it while the
+// heartbeat is this recent: just over two 120 s ticks.
+const SAMPLER_HEARTBEAT_FRESH_MS = 300_000;
+// How old a cache of a login the keychain could not confirm may be and still be served
+const UNVERIFIED_LOGIN_CACHE_MAX_AGE = 3600; // seconds
 // Upper bound on how far ahead a lock may block fetching. The longest
 // legitimate lock is a 429 Retry-After, which servers keep far below a day.
 // The JSON lock stores an absolute deadline, so unlike the legacy mtime lock
@@ -108,8 +116,11 @@ const UsageCredentialsSchema = z.object({
 const UsageLockErrorSchema = z.enum(['timeout', 'rate-limited', 'parse-error']);
 const UsageLockSchema = z.object({
     blockedUntil: z.number(),
-    error: UsageLockErrorSchema.optional()
+    error: UsageLockErrorSchema.optional(),
+    // Consecutive 429s; absent in lock files written before the backoff grew
+    consecutiveRateLimits: z.number().int().nonnegative().optional()
 });
+const SamplerHeartbeatSchema = z.object({ atMs: z.number() });
 
 // The per-model fields (weeklySonnetUsage, weeklyOpusUsage, ...) are declared
 // by hand here and in UsageApiResponseSchema below because Zod object shapes
@@ -315,6 +326,32 @@ function tokenHashMatches(cachedHash: string | undefined, identity: UsageCacheId
     return cachedHash === identity.preferredHash || cachedHash === identity.accessTokenHash;
 }
 
+// Claude Code saves a new refresh token each time it refreshes the access token,
+// so a cache written before that refresh names a fingerprint this login no longer
+// has. It still belongs to this login when both fingerprints are recorded for the
+// same account in usage-account.json. Another account's usage is never accepted.
+async function cacheTokenHashMatches(
+    cachedHash: string | undefined,
+    credentials: UsageCredentials | null,
+    cacheIdentity: UsageCacheIdentity | null
+): Promise<boolean> {
+    if (tokenHashMatches(cachedHash, cacheIdentity)) {
+        return true;
+    }
+    if (cachedHash === undefined || credentials === null || cacheIdentity === null) {
+        return false;
+    }
+    const cachedAccount = findUsageAccount(cachedHash);
+    if (cachedAccount === null) {
+        return false;
+    }
+    try {
+        return await resolveUsageAccountKey(credentials, cacheIdentity.preferredHash) === cachedAccount.key;
+    } catch {
+        return false;
+    }
+}
+
 // parsed is a UsageApiResponseSchema-derived looseObject: declared keys (like
 // the legacy seven_day_sonnet/seven_day_opus fallback below) keep their exact
 // types, but looseObject's passthrough means indexing by a dynamic string
@@ -398,13 +435,16 @@ interface MacKeychainCredentialCandidate {
     service: string;
 }
 
+// 'miss': the item does not exist, or it holds no usable OAuth login.
+// 'unavailable': the keychain could not answer (a timeout, a signal, a spawn
+// error or any other exit status), so nothing is known about the login.
 type MacKeychainSecretResult = { kind: 'found'; secret: string }
     | { kind: 'miss' }
-    | { kind: 'timeout' };
+    | { kind: 'unavailable' };
 
 type MacKeychainCredentialResult = { kind: 'found'; credentials: UsageCredentials }
     | { kind: 'miss' }
-    | { kind: 'timeout' };
+    | { kind: 'unavailable' };
 
 function ensureCacheDirExists(): void {
     if (!fs.existsSync(CACHE_DIR)) {
@@ -430,11 +470,22 @@ function cacheUsageData(data: UsageData, now: number, fetchedAtMs: number): Usag
 }
 
 function writeUsageCache(usageData: UsageData, cacheIdentity: UsageCacheIdentity | null): void {
+    const cachePath = getUsageFilePath('json');
+    // Written beside the cache and renamed over it, so a concurrent reader sees the
+    // old file or the new one, never a partial write (see writeCachedAccountEmail)
+    const tempPath = `${cachePath}.${process.pid}.tmp`;
     try {
         ensureCacheDirExists();
-        fs.writeFileSync(getUsageFilePath('json'), JSON.stringify({ ...usageData, tokenHash: cacheIdentity?.preferredHash }));
+        fs.writeFileSync(tempPath, JSON.stringify({ ...usageData, tokenHash: cacheIdentity?.preferredHash }));
+        fs.renameSync(tempPath, cachePath);
     } catch {
         // Ignore cache write errors
+    } finally {
+        try {
+            fs.unlinkSync(tempPath);
+        } catch {
+            // Already renamed or never created
+        }
     }
 }
 
@@ -473,14 +524,14 @@ function hasRequiredUsageFields(data: UsageData, requiredFields: readonly UsageD
     return requiredFields.every(field => hasRequiredUsageField(data, field));
 }
 
-function getStaleUsageOrError(
+async function getStaleUsageOrError(
     error: UsageError,
     now: number,
-    cacheIdentity: UsageCacheIdentity | null,
+    credentials: UsageCredentials | null,
     errorCacheMaxAge = LOCK_MAX_AGE,
     requiredFields: readonly UsageDataField[] = []
-): UsageData {
-    const stale = readStaleUsageCache(cacheIdentity, now);
+): Promise<UsageData> {
+    const stale = await readStaleUsageCache(credentials, now);
     if (stale && !stale.data.error) {
         const complete = hasRequiredUsageFields(stale.data, requiredFields);
         if (complete || requiredFields.some(field => hasRequiredUsageField(stale.data, field))) {
@@ -586,11 +637,15 @@ export function parseMacKeychainCredentialCandidates(rawDump: string, servicePre
         .map(candidate => candidate.service);
 }
 
-function isExecFileTimeoutError(error: unknown): boolean {
+// `security find-generic-password` exits with 44 when the item does not exist (checked
+// on this machine). Only that status is a miss: a timeout, a signal, a spawn error or
+// any other status means the keychain could not answer, so the login is unknown.
+// dump-keychain has no item-missing status, so its failures are unknown too.
+function isKeychainItemMissing(error: unknown): boolean {
     return typeof error === 'object'
         && error !== null
-        && 'code' in error
-        && error.code === 'ETIMEDOUT';
+        && 'status' in error
+        && error.status === 44;
 }
 
 function readMacKeychainSecret(service: string, account?: string): MacKeychainSecretResult {
@@ -605,7 +660,7 @@ function readMacKeychainSecret(service: string, account?: string): MacKeychainSe
         ).trim();
         return { kind: 'found', secret };
     } catch (error) {
-        return { kind: isExecFileTimeoutError(error) ? 'timeout' : 'miss' };
+        return { kind: isKeychainItemMissing(error) ? 'miss' : 'unavailable' };
     }
 }
 
@@ -636,7 +691,7 @@ function readUsageCredentialsFromMacKeychainUserAccount(service: string): MacKey
     return osUsername ? readUsageCredentialsFromMacKeychainService(service, osUsername) : { kind: 'miss' };
 }
 
-function listMacKeychainCredentialCandidates(): string[] | { kind: 'miss' | 'timeout' } {
+function listMacKeychainCredentialCandidates(): string[] | { kind: 'miss' | 'unavailable' } {
     try {
         const rawDump = execFileSync(
             'security',
@@ -652,7 +707,7 @@ function listMacKeychainCredentialCandidates(): string[] | { kind: 'miss' | 'tim
 
         return parseMacKeychainCredentialCandidates(rawDump);
     } catch (error) {
-        return { kind: isExecFileTimeoutError(error) ? 'timeout' : 'miss' };
+        return { kind: isKeychainItemMissing(error) ? 'miss' : 'unavailable' };
     }
 }
 
@@ -700,9 +755,26 @@ export function getMacKeychainConfigDirService(): string | null {
     return `${MACOS_USAGE_CREDENTIALS_SERVICE}-${suffix}`;
 }
 
+// The login the keychain holds, or the credentials file's. keychainAvailable is
+// false when a keychain read could not answer (see isKeychainItemMissing): the
+// file's login is then unverified, and fetchUsageData does not trust it blindly.
+interface UsageCredentialsLookup {
+    credentials: UsageCredentials | null;
+    keychainAvailable: boolean;
+}
+
 export function getUsageCredentials(): UsageCredentials | null {
+    return lookUpUsageCredentials().credentials;
+}
+
+function lookUpUsageCredentials(): UsageCredentialsLookup {
+    const fromFile = (keychainAvailable: boolean): UsageCredentialsLookup => ({
+        credentials: readUsageCredentialsFromCredentialsFile(),
+        keychainAvailable
+    });
+
     if (process.platform !== 'darwin') {
-        return readUsageCredentialsFromCredentialsFile();
+        return fromFile(true);
     }
 
     const configDirService = getMacKeychainConfigDirService();
@@ -713,31 +785,35 @@ export function getUsageCredentials(): UsageCredentials | null {
         // profile's own .credentials.json rather than surface another
         // account's usage.
         const result = readUsageCredentialsFromMacKeychainService(configDirService);
-        return result.kind === 'found' ? result.credentials : readUsageCredentialsFromCredentialsFile();
+        return result.kind === 'found'
+            ? { credentials: result.credentials, keychainAvailable: true }
+            : fromFile(result.kind === 'miss');
     }
 
+    // An unavailable keychain stops the lookup here: the other services may
+    // belong to other logins, and the file is then checked against the cache.
     const defaultResult = readUsageCredentialsFromMacKeychainService(MACOS_USAGE_CREDENTIALS_SERVICE);
     if (defaultResult.kind === 'found') {
-        return defaultResult.credentials;
+        return { credentials: defaultResult.credentials, keychainAvailable: true };
     }
 
-    if (defaultResult.kind === 'timeout') {
-        return readUsageCredentialsFromCredentialsFile();
+    if (defaultResult.kind === 'unavailable') {
+        return fromFile(false);
     }
 
     const accountResult = readUsageCredentialsFromMacKeychainUserAccount(MACOS_USAGE_CREDENTIALS_SERVICE);
     if (accountResult.kind === 'found') {
-        return accountResult.credentials;
+        return { credentials: accountResult.credentials, keychainAvailable: true };
     }
 
-    if (accountResult.kind === 'timeout') {
-        return readUsageCredentialsFromCredentialsFile();
+    if (accountResult.kind === 'unavailable') {
+        return fromFile(false);
     }
 
     const candidateResult = readUsageCredentialsFromMacKeychainCandidates();
     return candidateResult.kind === 'found'
-        ? candidateResult.credentials
-        : readUsageCredentialsFromCredentialsFile();
+        ? { credentials: candidateResult.credentials, keychainAvailable: true }
+        : fromFile(candidateResult.kind === 'miss');
 }
 
 export function getUsageToken(): string | null {
@@ -759,20 +835,24 @@ function getUsageCredentialsSource(): string {
 }
 
 function getUsageCredentialsWithBackoff(now: number): UsageCredentials | null {
+    return getUsageCredentialsLookupWithBackoff(now).credentials;
+}
+
+function getUsageCredentialsLookupWithBackoff(now: number): UsageCredentialsLookup {
     const source = getUsageCredentialsSource();
     try {
         const lock = parseJsonWithSchema(fs.readFileSync(getUsageFilePath('credentials.lock'), 'utf8'), NoCredentialsLockSchema);
         // Bounded like the usage lock, so a deadline written before the clock
         // was set back cannot stretch the backoff.
         if (lock?.source === source && lock.blockedUntil > now && lock.blockedUntil <= now + LOCK_MAX_AGE) {
-            return null;
+            return { credentials: null, keychainAvailable: true };
         }
     } catch {
         // No recorded miss - look the credentials up
     }
 
-    const credentials = getUsageCredentials();
-    if (!credentials) {
+    const lookup = lookUpUsageCredentials();
+    if (!lookup.credentials) {
         try {
             ensureCacheDirExists();
             fs.writeFileSync(getUsageFilePath('credentials.lock'), JSON.stringify({ blockedUntil: now + LOCK_MAX_AGE, source }));
@@ -781,7 +861,7 @@ function getUsageCredentialsWithBackoff(now: number): UsageCredentials | null {
         }
     }
 
-    return credentials;
+    return lookup;
 }
 
 // A stale cache can outlive its windows (overnight, while the API keeps
@@ -810,15 +890,58 @@ export function getUsageLoginFingerprint(): string | null {
     return credentials ? getUsageCacheIdentity(credentials).preferredHash : null;
 }
 
-function readStaleUsageCache(cacheIdentity: UsageCacheIdentity | null, now: number): { data: UsageData; fetchedAtMs: number } | null {
+async function readStaleUsageCache(credentials: UsageCredentials | null, now: number): Promise<{ data: UsageData; fetchedAtMs: number } | null> {
     try {
         const fetchedAtMs = fs.statSync(getUsageFilePath('json')).mtimeMs;
         const rawCache = fs.readFileSync(getUsageFilePath('json'), 'utf8');
-        if (!tokenHashMatches(readCachedTokenHash(rawCache), cacheIdentity)) {
+        const cacheIdentity = credentials ? getUsageCacheIdentity(credentials) : null;
+        const matches = await cacheTokenHashMatches(readCachedTokenHash(rawCache), credentials, cacheIdentity);
+        if (!matches) {
             return null;
         }
         const data = parseCachedUsageData(rawCache);
         return data ? { data: dropResetWindows(data, now), fetchedAtMs } : null;
+    } catch {
+        return null;
+    }
+}
+
+// Used when the keychain read failed (it timed out or errored), so the credentials
+// file's login is not confirmed. Its cache is trusted when the fingerprint matches,
+// or when the same account is proven through cacheTokenHashMatches: that may do one
+// leased profile lookup for the file's login, which is not a usage request. A failed
+// lookup leaves the login unverified. Otherwise the cache is served while it is
+// under an hour old, and a fetch with the file's tokens is not made, since it could
+// store another login's usage. A cache a little ahead of this render's clock counts:
+// the sampler may have written it while this render waited on the keychain. A cache
+// missing the requested fields is served with the 'timeout' error, as the keychain
+// did not answer. Null when the login is verified, or when there is no such cache.
+async function unverifiedLoginCache(
+    credentials: UsageCredentials,
+    now: number,
+    requiredFields: readonly UsageDataField[] = []
+): Promise<{ data: UsageData; fetchedAtMs: number } | null> {
+    try {
+        const fetchedAtMs = fs.statSync(getUsageFilePath('json')).mtimeMs;
+        const rawCache = fs.readFileSync(getUsageFilePath('json'), 'utf8');
+        const cacheIdentity = getUsageCacheIdentity(credentials);
+        if (await cacheTokenHashMatches(readCachedTokenHash(rawCache), credentials, cacheIdentity)) {
+            return null;
+        }
+        // As the fresh-file check does, a cache up to CACHE_MAX_AGE ahead still counts
+        const ageSeconds = now - Math.floor(fetchedAtMs / 1000);
+        if (!(ageSeconds < UNVERIFIED_LOGIN_CACHE_MAX_AGE && ageSeconds > -CACHE_MAX_AGE)) {
+            return null;
+        }
+        const data = parseCachedUsageData(rawCache);
+        if (!data || data.error) {
+            return null;
+        }
+        const windowsKept = dropResetWindows(data, now);
+        return {
+            data: hasRequiredUsageFields(windowsKept, requiredFields) ? windowsKept : { ...windowsKept, error: 'timeout' },
+            fetchedAtMs
+        };
     } catch {
         return null;
     }
@@ -837,8 +960,24 @@ function hasUsageCacheOutlivedRefresh(now: number): boolean {
     }
 }
 
-function writeUsageLock(blockedUntil: number, error: UsageLockError): string {
-    const contents = JSON.stringify({ blockedUntil, error });
+// Consecutive 429s, kept in the lock file so the count survives the in-flight lock
+// that replaces the 429 lock. Zero for a missing or legacy lock file.
+function readConsecutiveRateLimits(): number {
+    try {
+        return parseJsonWithSchema(fs.readFileSync(getUsageFilePath('lock'), 'utf8'), UsageLockSchema)?.consecutiveRateLimits ?? 0;
+    } catch {
+        return 0;
+    }
+}
+
+// Every lock write carries the count forward, so only a 429 (which passes its
+// new count) or a successful fetch (which passes 0) changes it.
+function writeUsageLock(blockedUntil: number, error: UsageLockError, consecutiveRateLimits = readConsecutiveRateLimits()): string {
+    const contents = JSON.stringify({
+        blockedUntil,
+        error,
+        ...(consecutiveRateLimits > 0 ? { consecutiveRateLimits } : {})
+    });
     try {
         ensureCacheDirExists();
         fs.writeFileSync(getUsageFilePath('lock'), contents);
@@ -846,6 +985,60 @@ function writeUsageLock(blockedUntil: number, error: UsageLockError): string {
         // Ignore lock file errors
     }
     return contents;
+}
+
+// The server's Retry-After, or the growing backoff when that is longer: 300 s after
+// the first 429, doubling for each one after it, up to MAX_RATE_LIMIT_BACKOFF.
+function rateLimitBackoffSeconds(retryAfterSeconds: number, consecutiveRateLimits: number): number {
+    const grownSeconds = Math.min(MAX_RATE_LIMIT_BACKOFF, DEFAULT_RATE_LIMIT_BACKOFF * 2 ** (consecutiveRateLimits - 1));
+    return Math.max(retryAfterSeconds, grownSeconds);
+}
+
+type UsageRequestClaim
+    = { kind: 'claimed'; inFlightLock: string }
+        | { kind: 'locked'; lock: { blockedUntil: number; error: UsageLockError } };
+
+// Takes the in-flight lock for one usage request. The check and the write run under
+// the cache lock (withCacheLock), so of several processes that find no active lock,
+// exactly one gets it; the others see the lock it holds, or a short 'timeout' lock
+// while it is being taken. A crashed holder's lock still expires after LOCK_MAX_AGE.
+function claimUsageRequest(now: number): UsageRequestClaim {
+    const outcome: { claim?: UsageRequestClaim } = {};
+    try {
+        ensureCacheDirExists();
+    } catch {
+        // The lock write below reports nothing either; the request proceeds as before
+    }
+    withCacheLock(getUsageFilePath('lock'), () => {
+        const activeLock = readActiveUsageLock(now);
+        if (activeLock) {
+            outcome.claim = { kind: 'locked', lock: activeLock };
+            return;
+        }
+        outcome.claim = { kind: 'claimed', inFlightLock: writeUsageLock(now + LOCK_MAX_AGE, 'timeout') };
+    });
+    return outcome.claim ?? { kind: 'locked', lock: { blockedUntil: now + LOCK_MAX_AGE, error: 'timeout' } };
+}
+
+// The sampler writes this on every tick, failed and locked ticks included
+function writeSamplerHeartbeat(nowMs: number): void {
+    try {
+        ensureCacheDirExists();
+        fs.writeFileSync(getUsageFilePath('sampler'), JSON.stringify({ atMs: nowMs }));
+    } catch {
+        // Ignore heartbeat write errors
+    }
+}
+
+// Alive when the last heartbeat is within SAMPLER_HEARTBEAT_FRESH_MS either way, so
+// a heartbeat dated a little ahead (clock skew) counts but one far ahead does not
+function isSamplerAlive(nowMs: number): boolean {
+    try {
+        const heartbeat = parseJsonWithSchema(fs.readFileSync(getUsageFilePath('sampler'), 'utf8'), SamplerHeartbeatSchema);
+        return heartbeat !== null && Math.abs(nowMs - heartbeat.atMs) < SAMPLER_HEARTBEAT_FRESH_MS;
+    } catch {
+        return false;
+    }
 }
 
 // Remove the lock only while it still holds the in-flight record this process
@@ -1063,9 +1256,26 @@ export async function fetchUsageData(options: FetchUsageDataOptions = {}): Promi
     // failures are not masked as timeout) and fingerprint them so the file cache
     // can be invalidated on an account switch: a different login, written by a
     // logout/login, no longer matches the cached fingerprint.
-    const credentials = getUsageCredentialsWithBackoff(now);
+    const lookup = getUsageCredentialsLookupWithBackoff(now);
+    const credentials = lookup.credentials;
     const token = credentials?.accessToken ?? null;
     const cacheIdentity = credentials ? getUsageCacheIdentity(credentials) : null;
+
+    // The keychain could not answer, so the file's login is unverified: its cache
+    // is served without a usage request, and nothing is written (see unverifiedLoginCache)
+    if (credentials && !lookup.keychainAvailable) {
+        const unverified = await unverifiedLoginCache(credentials, now, requiredFields);
+        if (unverified) {
+            // The served cache belongs to another login, so no account is booked for the file's
+            lastUsageAccountKey = null;
+            lastUsageCredentials = null;
+            if (hasUsageCacheOutlivedRefresh(now)) {
+                staleUsageFallbacks.add(unverified.data);
+            }
+            return cacheUsageData(unverified.data, now, unverified.fetchedAtMs);
+        }
+    }
+
     lastUsageAccountKey = cacheIdentity?.preferredHash ?? null;
     lastUsageCredentials = credentials;
 
@@ -1081,8 +1291,8 @@ export async function fetchUsageData(options: FetchUsageDataOptions = {}): Promi
             const rawCache = fs.readFileSync(getUsageFilePath('json'), 'utf8');
             const fileData = parseCachedUsageData(rawCache);
             if (fileData && !fileData.error
-                && tokenHashMatches(readCachedTokenHash(rawCache), cacheIdentity)
-                && hasRequiredUsageFields(fileData, requiredFields)) {
+                && hasRequiredUsageFields(fileData, requiredFields)
+                && await cacheTokenHashMatches(readCachedTokenHash(rawCache), credentials, cacheIdentity)) {
                 return cacheUsageData(fileData, now, stat.mtimeMs);
             }
         }
@@ -1091,45 +1301,58 @@ export async function fetchUsageData(options: FetchUsageDataOptions = {}): Promi
     }
 
     if (!token) {
-        return getStaleUsageOrError('no-credentials', now, cacheIdentity, LOCK_MAX_AGE, requiredFields);
+        return getStaleUsageOrError('no-credentials', now, credentials, LOCK_MAX_AGE, requiredFields);
     }
 
-    const activeLock = readActiveUsageLock(now);
-    if (activeLock) {
+    // While the sampler is alive it keeps the cache fresh, so a render with usable
+    // stale data for this account serves that instead of asking the API itself
+    if (isSamplerAlive(Date.now())) {
+        const stale = await readStaleUsageCache(credentials, now);
+        if (stale && !stale.data.error && hasRequiredUsageFields(stale.data, requiredFields)) {
+            if (hasUsageCacheOutlivedRefresh(now)) {
+                staleUsageFallbacks.add(stale.data);
+            }
+            return cacheUsageData(stale.data, now, stale.fetchedAtMs);
+        }
+    }
+
+    const claim = claimUsageRequest(now);
+    if (claim.kind === 'locked') {
         return getStaleUsageOrError(
-            activeLock.error,
+            claim.lock.error,
             now,
-            cacheIdentity,
-            Math.max(1, activeLock.blockedUntil - now),
+            credentials,
+            Math.max(1, claim.lock.blockedUntil - now),
             requiredFields
         );
     }
-
-    const inFlightLock = writeUsageLock(now + LOCK_MAX_AGE, 'timeout');
+    const inFlightLock = claim.inFlightLock;
 
     // Fetch from API using Node's https module
     try {
         const response = await fetchFromUsageApi(token);
 
         if (response.kind === 'rate-limited') {
-            writeUsageLock(now + response.retryAfterSeconds, 'rate-limited');
-            return getStaleUsageOrError('rate-limited', now, cacheIdentity, response.retryAfterSeconds, requiredFields);
+            const consecutiveRateLimits = readConsecutiveRateLimits() + 1;
+            const backoffSeconds = rateLimitBackoffSeconds(response.retryAfterSeconds, consecutiveRateLimits);
+            writeUsageLock(now + backoffSeconds, 'rate-limited', consecutiveRateLimits);
+            return await getStaleUsageOrError('rate-limited', now, credentials, backoffSeconds, requiredFields);
         }
 
         if (response.kind === 'error') {
-            return getStaleUsageOrError('api-error', now, cacheIdentity, LOCK_MAX_AGE, requiredFields);
+            return await getStaleUsageOrError('api-error', now, credentials, LOCK_MAX_AGE, requiredFields);
         }
 
         const usageData = parseUsageApiResponse(response.body);
         if (!usageData) {
             writeUsageLock(now + LOCK_MAX_AGE, 'parse-error');
-            return getStaleUsageOrError('parse-error', now, cacheIdentity, LOCK_MAX_AGE, requiredFields);
+            return await getStaleUsageOrError('parse-error', now, credentials, LOCK_MAX_AGE, requiredFields);
         }
 
         // Validate we got actual data
         if (usageData.sessionUsage === undefined && usageData.weeklyUsage === undefined) {
             writeUsageLock(now + LOCK_MAX_AGE, 'parse-error');
-            return getStaleUsageOrError('parse-error', now, cacheIdentity, LOCK_MAX_AGE, requiredFields);
+            return await getStaleUsageOrError('parse-error', now, credentials, LOCK_MAX_AGE, requiredFields);
         }
 
         writeUsageCache(usageData, cacheIdentity);
@@ -1139,12 +1362,19 @@ export async function fetchUsageData(options: FetchUsageDataOptions = {}): Promi
         // still need the short throttle so later renders do not refetch every time.
         if (hasRequiredUsageFields(usageData, requiredFields)) {
             clearOwnUsageLock(inFlightLock);
+        } else {
+            // A successful fetch is what resets the count of consecutive 429s
+            writeUsageLock(now + LOCK_MAX_AGE, 'timeout', 0);
         }
 
-        return cacheUsageData(usageData, now, Date.now());
+        const data = cacheUsageData(usageData, now, Date.now());
+        if (credentials) {
+            await recordUsageAccount(credentials);
+        }
+        return data;
     } catch {
         writeUsageLock(now + LOCK_MAX_AGE, 'parse-error');
-        return getStaleUsageOrError('parse-error', now, cacheIdentity, LOCK_MAX_AGE, requiredFields);
+        return getStaleUsageOrError('parse-error', now, credentials, LOCK_MAX_AGE, requiredFields);
     }
 }
 
@@ -1158,26 +1388,36 @@ export type FreshUsageResult
 // skips the CACHE_MAX_AGE short-circuit (it wants a live reading every tick) but
 // honours the same usage.lock and writes the same usage.json as fetchUsageData.
 export async function fetchFreshUsageData(): Promise<FreshUsageResult> {
-    const now = Math.floor(Date.now() / 1000);
+    const nowMs = Date.now();
+    const now = Math.floor(nowMs / 1000);
 
-    const credentials = getUsageCredentials();
+    const lookup = lookUpUsageCredentials();
+    const credentials = lookup.credentials;
     if (!credentials) {
         return { kind: 'error', error: 'no-credentials' };
     }
+    // An unverified login with a cache of another one: no request, and the error
+    // says the login cannot be confirmed (the sampler serves no stale cache)
+    if (!lookup.keychainAvailable && await unverifiedLoginCache(credentials, now) !== null) {
+        return { kind: 'error', error: 'no-credentials' };
+    }
+    // Only a tick with a login the sampler may use says it is alive: a heartbeat
+    // from a sampler without credentials would keep renders off the API forever
+    writeSamplerHeartbeat(nowMs);
     const cacheIdentity = getUsageCacheIdentity(credentials);
 
-    const activeLock = readActiveUsageLock(now);
-    if (activeLock) {
-        return { kind: 'locked', error: activeLock.error, blockedUntil: activeLock.blockedUntil };
+    const claim = claimUsageRequest(now);
+    if (claim.kind === 'locked') {
+        return { kind: 'locked', error: claim.lock.error, blockedUntil: claim.lock.blockedUntil };
     }
-
-    const inFlightLock = writeUsageLock(now + LOCK_MAX_AGE, 'timeout');
+    const inFlightLock = claim.inFlightLock;
 
     try {
         const response = await fetchFromUsageApi(credentials.accessToken);
 
         if (response.kind === 'rate-limited') {
-            writeUsageLock(now + response.retryAfterSeconds, 'rate-limited');
+            const consecutiveRateLimits = readConsecutiveRateLimits() + 1;
+            writeUsageLock(now + rateLimitBackoffSeconds(response.retryAfterSeconds, consecutiveRateLimits), 'rate-limited', consecutiveRateLimits);
             return { kind: 'error', error: 'rate-limited' };
         }
 
@@ -1193,7 +1433,9 @@ export async function fetchFreshUsageData(): Promise<FreshUsageResult> {
 
         writeUsageCache(usageData, cacheIdentity);
         clearOwnUsageLock(inFlightLock);
-        return { kind: 'success', data: cacheUsageData(usageData, now, Date.now()) };
+        const data = cacheUsageData(usageData, now, Date.now());
+        await recordUsageAccount(credentials);
+        return { kind: 'success', data };
     } catch {
         writeUsageLock(now + LOCK_MAX_AGE, 'parse-error');
         return { kind: 'error', error: 'parse-error' };
@@ -1454,6 +1696,26 @@ async function lookUpProfile(
         return answer;
     } finally {
         releaseAccountEmailLease(tokenHash, owner);
+    }
+}
+
+// The account of a login's fingerprint, from usage-account.json or else asked from
+// the profile endpoint once (lookUpProfile holds off the failures). Null when unknown.
+async function resolveUsageAccountKey(credentials: UsageCredentials, tokenHash: string): Promise<string | null> {
+    if (findUsageAccount(tokenHash) === null) {
+        await lookUpProfile(credentials, tokenHash, 'accountKey', () => findUsageAccount(tokenHash) !== null);
+    }
+    return findUsageAccount(tokenHash)?.key ?? null;
+}
+
+// Records the account of the login a successful usage fetch just used, so a later
+// token refresh can be matched to the cache. A failed lookup never changes the usage
+// result; the next fetch asks again.
+async function recordUsageAccount(credentials: UsageCredentials): Promise<void> {
+    try {
+        await resolveUsageAccountKey(credentials, getUsageCacheIdentity(credentials).preferredHash);
+    } catch {
+        // Asked again on a later fetch
     }
 }
 

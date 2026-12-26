@@ -25,7 +25,14 @@ import {
 } from './proxy-test-helpers';
 
 const require = createRequire(import.meta.url);
-const { execFileSync: realExecFileSync } = require('node:child_process') as { execFileSync: typeof childProcess.execFileSync };
+const { execFile: realExecFile, execFileSync: realExecFileSync } = require('node:child_process') as {
+    execFile: typeof childProcess.execFile;
+    execFileSync: typeof childProcess.execFileSync;
+};
+
+// Each probe starts a bun process, and the suites run several per test. On a
+// loaded machine a probe-heavy test can pass 5 seconds without a failing assertion.
+const PROBE_SUITE_OPTIONS = { timeout: 30_000 };
 
 interface UsageProbeResult {
     renderedEmail: string | null;
@@ -34,7 +41,9 @@ interface UsageProbeResult {
     staleFallback: [boolean, boolean];
     lockExists: boolean;
     cacheExists: boolean;
+    // Usage API requests only; profile requests are counted in profileRequestCount
     requestCount: number;
+    profileRequestCount: number;
     proxyAgentConfigured: boolean;
     requestHost: string | null;
     requestPath: string | null;
@@ -87,6 +96,10 @@ interface ProbeOptions {
     target?: 'account-email' | 'usage' | 'usage-account' | 'usage-account-and-email';
     // The reply to profile requests; without it they get the usage reply.
     profileReply?: ProbeReply;
+    // Holds the usage reply back, so a request stays in flight while other processes run
+    responseDelayMs?: number;
+    // Real clock time (ms) at which a probe starts its request, shared by probes run together
+    startAtMs?: number;
 }
 
 function createProbeHarness() {
@@ -109,6 +122,7 @@ const responseHeaders = JSON.parse(process.env.TEST_RESPONSE_HEADERS_JSON || '{}
 const statusCode = Number(process.env.TEST_STATUS_CODE || (mode === 'success' ? '200' : '500'));
 const usageReply = { mode, responseBody, responseHeaders, statusCode };
 let requestCount = 0;
+let profileRequestCount = 0;
 let proxyAgentConfigured = false;
 let requestHost = null;
 let requestPath = null;
@@ -121,15 +135,27 @@ const readAccountCache = () => (fs.existsSync(accountCacheFile) ? JSON.parse(fs.
 const listProfileLeases = () => (fs.existsSync(probeCacheDir) ? fs.readdirSync(probeCacheDir).filter(name => name.endsWith('.inflight')) : []);
 
 https.request = (...args) => {
-    requestCount += 1;
     const callback = args.find(value => typeof value === 'function');
     const options = args.find(value => value && typeof value === 'object' && !Buffer.isBuffer(value));
-    proxyAgentConfigured = Boolean(options?.agent);
-    requestHost = options?.hostname ?? null;
-    requestPath = options?.path ?? null;
-    requestAuthorization = options?.headers?.Authorization ?? null;
     requestPaths.push(options?.path ?? null);
     const isProfileRequest = options?.path === '/api/oauth/profile';
+    // The request fields below describe the usage request when there is one; the
+    // profile request that follows a successful fetch must not overwrite them.
+    // A flow with only profile requests reports the first of those.
+    const describesRequest = !isProfileRequest || requestCount === 0;
+    if (isProfileRequest) {
+        profileRequestCount += 1;
+    } else {
+        requestCount += 1;
+        // Shared by every probe process that uses this home, so concurrent runs can be counted in total
+        fs.appendFileSync(path.join(os.homedir(), 'usage-requests.log'), 'usage\\n');
+    }
+    if (describesRequest) {
+        proxyAgentConfigured = Boolean(options?.agent);
+        requestHost = options?.hostname ?? null;
+        requestPath = options?.path ?? null;
+        requestAuthorization = options?.headers?.Authorization ?? null;
+    }
     if (isProfileRequest) {
         profileAuthorization = options?.headers?.Authorization ?? null;
         profileLeasesDuringProfileRequest = listProfileLeases();
@@ -166,6 +192,14 @@ https.request = (...args) => {
         },
         destroy() {},
         end() {
+            const delayMs = Number(process.env.TEST_RESPONSE_DELAY_MS || 0);
+            if (delayMs > 0) {
+                setTimeout(() => request.respond(), delayMs);
+            } else {
+                request.respond();
+            }
+        },
+        respond() {
             // Simulates a concurrent render replacing the lock while this
             // request is in flight.
             if (process.env.TEST_LOCK_DURING_REQUEST) {
@@ -220,7 +254,13 @@ const probeCacheDir = path.join(os.homedir(), '.cache', 'ccstatusline');
 const accountCacheFile = path.join(probeCacheDir, 'usage-account.json');
 const nowMs = Number(process.env.TEST_NOW_MS || Date.now());
 const requiredFields = JSON.parse(process.env.TEST_REQUIRED_FIELDS_JSON || '[]');
+const realNow = Date.now.bind(Date);
 Date.now = () => nowMs;
+// Probes started together wait here for a shared moment, so their requests overlap
+const startAtMs = Number(process.env.TEST_START_AT_MS || 0);
+while (startAtMs > 0 && realNow() < startAtMs) {
+    // Spin until every probe in the round has started
+}
 
 const fetchOnce = async () => {
     if (process.env.TEST_PROBE_TARGET === 'account-email') {
@@ -258,6 +298,7 @@ process.stdout.write(JSON.stringify({
     lockExists: fs.existsSync(lockFile),
     cacheExists: fs.existsSync(cacheFile),
     requestCount,
+    profileRequestCount,
     proxyAgentConfigured,
     requestHost,
     requestPath,
@@ -333,7 +374,7 @@ process.stdout.write(JSON.stringify({
         return tokenHome;
     }
 
-    function runProbe(options: ProbeOptions): UsageProbeResult {
+    function probeEnv(options: ProbeOptions): NodeJS.ProcessEnv {
         const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => {
             const normalizedKey = key.toUpperCase();
             return normalizedKey !== 'CLAUDE_CONFIG_DIR'
@@ -357,7 +398,9 @@ process.stdout.write(JSON.stringify({
             TEST_RESPONSE_HEADERS_JSON: JSON.stringify(options.responseHeaders ?? {}),
             TEST_STATUS_CODE: String(options.statusCode ?? (options.mode === 'success' ? 200 : 500)),
             TEST_PROBE_TARGET: options.target ?? 'usage',
-            TEST_PROFILE_REPLY_JSON: options.profileReply ? JSON.stringify(options.profileReply) : ''
+            TEST_PROFILE_REPLY_JSON: options.profileReply ? JSON.stringify(options.profileReply) : '',
+            TEST_RESPONSE_DELAY_MS: String(options.responseDelayMs ?? 0),
+            TEST_START_AT_MS: String(options.startAtMs ?? 0)
         });
 
         if (options.claudeConfigDir !== undefined) {
@@ -384,9 +427,13 @@ process.stdout.write(JSON.stringify({
             env.NO_PROXY = options.noProxy;
         }
 
+        return env;
+    }
+
+    function runProbe(options: ProbeOptions): UsageProbeResult {
         const output = realExecFileSync(process.execPath, [probeScriptPath], {
             encoding: 'utf8',
-            env
+            env: probeEnv(options)
         });
 
         const result = JSON.parse(output) as UsageProbeResult;
@@ -398,6 +445,19 @@ process.stdout.write(JSON.stringify({
         return result;
     }
 
+    // Real child processes, started together, sharing the homes they are given
+    function runProbesConcurrently(optionsList: ProbeOptions[]): Promise<UsageProbeResult[]> {
+        return Promise.all(optionsList.map(options => new Promise<UsageProbeResult>((resolve, reject) => {
+            realExecFile(process.execPath, [probeScriptPath], { encoding: 'utf8', env: probeEnv(options) }, (error, stdout) => {
+                if (error) {
+                    reject(new Error(error.message));
+                    return;
+                }
+                resolve(JSON.parse(stdout) as UsageProbeResult);
+            });
+        })));
+    }
+
     function cleanup(): void {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -407,12 +467,13 @@ process.stdout.write(JSON.stringify({
         createEmptyHome,
         createTimedOutSecurityHome,
         createTokenHome,
-        runProbe
+        runProbe,
+        runProbesConcurrently
     };
 }
 
-function parseLockContents(lockContents: string | null): { blockedUntil: number; error?: string } | null {
-    return lockContents ? JSON.parse(lockContents) as { blockedUntil: number; error?: string } : null;
+function parseLockContents(lockContents: string | null): { blockedUntil: number; error?: string; consecutiveRateLimits?: number } | null {
+    return lockContents ? JSON.parse(lockContents) as { blockedUntil: number; error?: string; consecutiveRateLimits?: number } : null;
 }
 
 // createTokenHome writes an access-token-only credentials file; these tests
@@ -421,7 +482,7 @@ function writeUsageCredentials(claudeConfig: string, claudeAiOauth: { accessToke
     fs.writeFileSync(path.join(claudeConfig, '.credentials.json'), JSON.stringify({ claudeAiOauth }));
 }
 
-function usageFilePath(profile: TokenHome, suffix: 'json' | 'lock' | 'credentials.lock'): string {
+function usageFilePath(profile: TokenHome, suffix: 'json' | 'lock' | 'credentials.lock' | 'sampler'): string {
     const hash = createHash('sha256').update(path.resolve(profile.claudeConfig)).digest('hex').slice(0, 16);
     return path.join(profile.home, '.cache', 'ccstatusline', `usage-${hash}.${suffix}`);
 }
@@ -434,7 +495,7 @@ function seedUsageCache(profile: TokenHome, contents: Record<string, unknown>): 
     return { cacheFile, mtimeMs: fs.statSync(cacheFile).mtimeMs };
 }
 
-describe('fetchUsageData error handling', () => {
+describe('fetchUsageData error handling', PROBE_SUITE_OPTIONS, () => {
     // Before the fixtures' 2030 resets, so their cached windows are still open
     const nowMs = 1800000000000;
     const successResponseBody = JSON.stringify({
@@ -1623,7 +1684,8 @@ describe('fetchUsageData error handling', () => {
             expect(result.requestCount).toBe(1);
             expect(parseLockContents(result.lockContents)).toEqual({
                 blockedUntil: Math.floor(rateLimitedNowMs / 1000) + 3600,
-                error: 'rate-limited'
+                error: 'rate-limited',
+                consecutiveRateLimits: 1
             });
         } finally {
             harness.cleanup();
@@ -2305,7 +2367,8 @@ describe('fetchUsageData error handling', () => {
             expect(rateLimitedResult.requestCount).toBe(1);
             expect(parseLockContents(rateLimitedResult.lockContents)).toEqual({
                 blockedUntil: Math.floor(rateLimitNowMs / 1000) + 3600,
-                error: 'rate-limited'
+                error: 'rate-limited',
+                consecutiveRateLimits: 1
             });
 
             const activeBackoffResult = harness.runProbe({
@@ -2555,7 +2618,8 @@ describe('fetchUsageData error handling', () => {
             expect(firstRateLimitedResult.requestCount).toBe(1);
             expect(parseLockContents(firstRateLimitedResult.lockContents)).toEqual({
                 blockedUntil: Math.floor(nowMs / 1000) + 300,
-                error: 'rate-limited'
+                error: 'rate-limited',
+                consecutiveRateLimits: 1
             });
 
             const activeBackoffResult = harness.runProbe({
@@ -2613,7 +2677,8 @@ describe('fetchUsageData error handling', () => {
             expect(result.second).toEqual({ error: 'rate-limited' });
             expect(parseLockContents(result.lockContents)).toEqual({
                 blockedUntil: Math.floor((nowMs + 900000) / 1000),
-                error: 'rate-limited'
+                error: 'rate-limited',
+                consecutiveRateLimits: 1
             });
         } finally {
             harness.cleanup();
@@ -2642,14 +2707,14 @@ describe('fetchUsageData error handling', () => {
 
             expect(result.first).toEqual({ error: 'timeout' });
             expect(result.second).toEqual({ error: 'timeout' });
-            expect(result.requestCount).toBe(0);
+            expect(result.profileRequestCount).toBe(0);
         } finally {
             harness.cleanup();
         }
     });
 });
 
-describe('fetchAccountEmail', () => {
+describe('fetchAccountEmail', PROBE_SUITE_OPTIONS, () => {
     const nowMs = 2200000000000;
     const nowSeconds = Math.floor(nowMs / 1000);
 
@@ -2698,7 +2763,7 @@ describe('fetchAccountEmail', () => {
             expect(result.first).toEqual({ status: 'available', email: 'current@example.com' });
             expect(result.second).toEqual({ status: 'available', email: 'current@example.com' });
             // The second call is answered from the cache
-            expect(result.requestCount).toBe(1);
+            expect(result.profileRequestCount).toBe(1);
             expect(result.requestHost).toBe('api.anthropic.com');
             expect(result.requestPath).toBe('/api/oauth/profile');
             expect(result.requestAuthorization).toBe('Bearer current-access-token');
@@ -2757,7 +2822,7 @@ describe('fetchAccountEmail', () => {
             });
 
             expect(result.first).toEqual({ status: 'available', email: 'current@example.com' });
-            expect(result.requestCount).toBe(0);
+            expect(result.profileRequestCount).toBe(0);
         } finally {
             harness.cleanup();
         }
@@ -2787,7 +2852,7 @@ describe('fetchAccountEmail', () => {
             });
 
             expect(result.first).toEqual({ status: 'available', email: 'current@example.com' });
-            expect(result.requestCount).toBe(1);
+            expect(result.profileRequestCount).toBe(1);
             expect(readCacheFile(home.home, `account-email-${fingerprint('current-refresh-token')}.json`)).toEqual({
                 tokenHash: fingerprint('current-refresh-token'),
                 email: 'current@example.com'
@@ -2823,7 +2888,7 @@ describe('fetchAccountEmail', () => {
 
             expect(result.first).toEqual({ status: 'unavailable' });
             expect(result.second).toEqual({ status: 'unavailable' });
-            expect(result.requestCount).toBe(1);
+            expect(result.profileRequestCount).toBe(1);
             expect(readCacheFile(home.home, `account-email-${fingerprint('test-token')}.lock`)).toEqual({
                 blockedUntil: nowSeconds + 30,
                 tokenHash: fingerprint('test-token')
@@ -2851,19 +2916,19 @@ describe('fetchAccountEmail', () => {
                 target: 'account-email'
             });
 
-            expect(lookUpAt(nowMs, home.claudeConfig, null).requestCount).toBe(1);
+            expect(lookUpAt(nowMs, home.claudeConfig, null).profileRequestCount).toBe(1);
 
             const heldOff = lookUpAt(nowMs + 10000, home.claudeConfig, 'current@example.com');
             expect(heldOff.first).toEqual({ status: 'unavailable' });
-            expect(heldOff.requestCount).toBe(0);
+            expect(heldOff.profileRequestCount).toBe(0);
 
             const otherLogin = lookUpAt(nowMs + 10000, otherProfile.claudeConfig, 'other@example.com');
             expect(otherLogin.first).toEqual({ status: 'available', email: 'other@example.com' });
-            expect(otherLogin.requestCount).toBe(1);
+            expect(otherLogin.profileRequestCount).toBe(1);
 
             const retried = lookUpAt(nowMs + 31000, home.claudeConfig, 'current@example.com');
             expect(retried.first).toEqual({ status: 'available', email: 'current@example.com' });
-            expect(retried.requestCount).toBe(1);
+            expect(retried.profileRequestCount).toBe(1);
         } finally {
             harness.cleanup();
         }
@@ -2892,17 +2957,17 @@ describe('fetchAccountEmail', () => {
             const failed = render(mode);
             expect(failed.first).toEqual({ status: 'unavailable' });
             expect(failed.renderedEmail).toBeNull();
-            expect(failed.requestCount).toBe(1);
+            expect(failed.profileRequestCount).toBe(1);
             expect(failed.requestAuthorization).toBe('Bearer current-access');
             const blocked = render('unexpected', nowMs + 10000);
             expect(blocked.first).toEqual({ status: 'unavailable' });
             expect(blocked.renderedEmail).toBeNull();
-            expect(blocked.requestCount).toBe(0);
+            expect(blocked.profileRequestCount).toBe(0);
             // The old email may remain cached, but only its own login may use it.
             writeUsageCredentials(home.claudeConfig, { accessToken: 'refreshed-previous-access', refreshToken: 'previous-refresh' });
             const previous = render('unexpected');
             expect(previous.renderedEmail).toBe('Account: previous@example.com');
-            expect(previous.requestCount).toBe(0);
+            expect(previous.profileRequestCount).toBe(0);
         } finally {
             harness.cleanup();
         }
@@ -2926,8 +2991,8 @@ describe('fetchAccountEmail', () => {
                 responseBody: profileResponseBody('recovered@example.com'),
                 target: 'account-email'
             });
-            expect(render(first, firstRateLimited ? 'status' : 'error', nowMs).requestCount).toBe(1);
-            expect(render(second, firstRateLimited ? 'error' : 'status', nowMs).requestCount).toBe(1);
+            expect(render(first, firstRateLimited ? 'status' : 'error', nowMs).profileRequestCount).toBe(1);
+            expect(render(second, firstRateLimited ? 'error' : 'status', nowMs).profileRequestCount).toBe(1);
             expect(readCacheFile(first.home, `account-email-${fingerprint('refresh-a')}.lock`)).toEqual({
                 tokenHash: fingerprint('refresh-a'),
                 blockedUntil: nowSeconds + (firstRateLimited ? 120 : 30)
@@ -2941,15 +3006,15 @@ describe('fetchAccountEmail', () => {
             for (const profile of [first, second]) {
                 const blocked = render(profile, 'unexpected', nowMs + 10000);
                 expect(blocked.first).toEqual({ status: 'unavailable' });
-                expect(blocked.requestCount).toBe(0);
+                expect(blocked.profileRequestCount).toBe(0);
             }
             const shortBackoff = firstRateLimited ? second : first;
             const longBackoff = firstRateLimited ? first : second;
-            expect(render(shortBackoff, 'error', nowMs + 31000).requestCount).toBe(1);
-            expect(render(longBackoff, 'unexpected', nowMs + 31000).requestCount).toBe(0);
+            expect(render(shortBackoff, 'error', nowMs + 31000).profileRequestCount).toBe(1);
+            expect(render(longBackoff, 'unexpected', nowMs + 31000).profileRequestCount).toBe(0);
             const recovered = render(longBackoff, 'success', nowMs + 121000);
             expect(recovered.first).toEqual({ status: 'available', email: 'recovered@example.com' });
-            expect(recovered.requestCount).toBe(1);
+            expect(recovered.profileRequestCount).toBe(1);
         } finally {
             harness.cleanup();
         }
@@ -2973,7 +3038,7 @@ describe('fetchAccountEmail', () => {
             });
 
             expect(result.first).toEqual({ status: 'unavailable' });
-            expect(result.requestCount).toBe(1);
+            expect(result.profileRequestCount).toBe(1);
             expect(readCacheFile(home.home, `account-email-${fingerprint('test-token')}.lock`)).toEqual({
                 blockedUntil: nowSeconds + 120,
                 tokenHash: fingerprint('test-token')
@@ -3004,7 +3069,7 @@ describe('fetchAccountEmail', () => {
             });
 
             expect(result.first).toEqual({ status: 'available', email: 'current@example.com' });
-            expect(result.requestCount).toBe(1);
+            expect(result.profileRequestCount).toBe(1);
         } finally {
             harness.cleanup();
         }
@@ -3026,7 +3091,7 @@ describe('fetchAccountEmail', () => {
 
             expect(result.first).toEqual({ status: 'no-credentials' });
             expect(result.second).toEqual({ status: 'no-credentials' });
-            expect(result.requestCount).toBe(0);
+            expect(result.profileRequestCount).toBe(0);
             expect(result.renderedEmail).toBe('Account: snapshot@example.com');
         } finally {
             harness.cleanup();
@@ -3046,7 +3111,7 @@ describe('fetchAccountEmail', () => {
 // token fingerprint changes each time Claude Code refreshes its tokens and
 // saves the new refresh token. The profile endpoint names the account and
 // organization the credentials belong to, which a refresh doesn't change.
-describe('lookUpUsageAccount', () => {
+describe('lookUpUsageAccount', PROBE_SUITE_OPTIONS, () => {
     const nowMs = 2200000000000;
     const nowSeconds = Math.floor(nowMs / 1000);
     const usageResponseBody = JSON.stringify({
@@ -3406,6 +3471,793 @@ describe('usage API request behind a proxy that never answers CONNECT', () => {
 
         expect(await __testing.fetchFromUsageApi('test-token', 50)).toEqual({ kind: 'error' });
         await proxy.connectionClosed;
+    });
+});
+
+describe('usage cache across a refresh-token rotation', PROBE_SUITE_OPTIONS, () => {
+    const usageBody = JSON.stringify({
+        five_hour: { utilization: 42, resets_at: '2030-01-01T00:00:00.000Z' },
+        seven_day: { utilization: 17, resets_at: '2030-01-07T00:00:00.000Z' }
+    });
+
+    function profileReply(accountUuid: string): ProbeReply {
+        return {
+            mode: 'success',
+            responseBody: JSON.stringify({
+                account: { uuid: accountUuid, email: 'user@example.com' },
+                organization: { uuid: 'organization-uuid', name: 'Example Org' }
+            })
+        };
+    }
+
+    function fingerprint(token: string): string {
+        return createHash('sha256').update(token).digest('hex').slice(0, 16);
+    }
+
+    // Fetches once as the first login, so the cache and the account record name it
+    function fetchAsFirstLogin(harness: ReturnType<typeof createProbeHarness>, home: TokenHome, profile: ProbeReply): UsageProbeResult {
+        writeUsageCredentials(home.claudeConfig, { accessToken: 'access-a', refreshToken: 'refresh-a' });
+        return harness.runProbe({
+            claudeConfigDir: home.claudeConfig,
+            home: home.home,
+            mode: 'success',
+            nowMs: Date.now(),
+            pathDir: home.bin,
+            requiredFields: ['sessionUsage'],
+            responseBody: usageBody,
+            profileReply: profile
+        });
+    }
+
+    // Claude Code rotates the refresh token, and the usage API rate-limits the next render
+    function renderRotatedThroughBackoff(harness: ReturnType<typeof createProbeHarness>, home: TokenHome, profile: ProbeReply): UsageProbeResult {
+        writeUsageCredentials(home.claudeConfig, { accessToken: 'access-b', refreshToken: 'refresh-b' });
+        const cacheMtimeMs = fs.statSync(usageFilePath(home, 'json')).mtimeMs;
+        const backedOffNowMs = cacheMtimeMs + 200000;
+        fs.writeFileSync(usageFilePath(home, 'lock'), JSON.stringify({
+            blockedUntil: Math.floor(backedOffNowMs / 1000) + 3600,
+            error: 'rate-limited'
+        }));
+
+        return harness.runProbe({
+            claudeConfigDir: home.claudeConfig,
+            home: home.home,
+            mode: 'unexpected',
+            nowMs: backedOffNowMs,
+            pathDir: home.bin,
+            requiredFields: ['sessionUsage'],
+            profileReply: profile
+        });
+    }
+
+    it('serves the cache through a rate-limit backoff when the rotated refresh token is the same account', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('rotated-same-account');
+            const first = fetchAsFirstLogin(harness, home, profileReply('account-uuid'));
+            expect(first.requestPaths).toEqual(['/api/oauth/usage', '/api/oauth/profile']);
+
+            const rotated = renderRotatedThroughBackoff(harness, home, profileReply('account-uuid'));
+
+            expect(rotated.first).toMatchObject({ sessionUsage: 42 });
+            expect(rotated.first).not.toHaveProperty('error');
+            expect(rotated.requestCount).toBe(0);
+            // The new refresh token is looked up once, to learn it is the same account
+            expect(rotated.profileRequestCount).toBe(1);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('does not serve the cache when the rotated refresh token belongs to another account', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('rotated-other-account');
+            fetchAsFirstLogin(harness, home, profileReply('account-uuid'));
+
+            const rotated = renderRotatedThroughBackoff(harness, home, profileReply('other-account-uuid'));
+
+            expect(rotated.first).toEqual({ error: 'rate-limited' });
+            expect(rotated.requestCount).toBe(0);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('does not serve the cache when its fingerprint was never recorded with an account', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('rotated-unknown-account');
+            const { mtimeMs } = seedUsageCache(home, { sessionUsage: 5, tokenHash: fingerprint('never-recorded-refresh') });
+            writeUsageCredentials(home.claudeConfig, { accessToken: 'access-b', refreshToken: 'refresh-b' });
+            const backedOffNowMs = mtimeMs + 200000;
+            fs.writeFileSync(usageFilePath(home, 'lock'), JSON.stringify({
+                blockedUntil: Math.floor(backedOffNowMs / 1000) + 3600,
+                error: 'rate-limited'
+            }));
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: backedOffNowMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                profileReply: profileReply('account-uuid')
+            });
+
+            expect(result.first).toEqual({ error: 'rate-limited' });
+            expect(result.requestCount).toBe(0);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('keeps a successful usage fetch when the account lookup after it fails', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('account-lookup-fails');
+            const result = fetchAsFirstLogin(harness, home, { mode: 'error' });
+
+            expect(result.first).toMatchObject({ sessionUsage: 42 });
+            expect(result.first).not.toHaveProperty('error');
+            expect(result.requestCount).toBe(1);
+        } finally {
+            harness.cleanup();
+        }
+    });
+});
+
+// The keychain is macOS-only; the fake `security` stands in for it on the probe's PATH
+describe.skipIf(process.platform !== 'darwin')('keychain read failures do not change the login', PROBE_SUITE_OPTIONS, () => {
+    const usageBody = JSON.stringify({
+        five_hour: { utilization: 42, resets_at: '2030-01-01T00:00:00.000Z' },
+        seven_day: { utilization: 17, resets_at: '2030-01-07T00:00:00.000Z' }
+    });
+
+    function fingerprint(token: string): string {
+        return createHash('sha256').update(token).digest('hex').slice(0, 16);
+    }
+
+    // The fake keychain answers with the given shell statement instead of a secret
+    function failKeychainWith(home: TokenHome, statement: string): void {
+        const securityScript = path.join(home.bin, 'security');
+        fs.writeFileSync(securityScript, `#!/bin/sh\n${statement}\n`);
+        fs.chmodSync(securityScript, 0o755);
+    }
+
+    // The cache belongs to the first login, and the credentials file now holds a second one
+    function setUpSecondLoginFile(home: TokenHome): ReturnType<typeof seedUsageCache> {
+        writeUsageCredentials(home.claudeConfig, { accessToken: 'access-b', refreshToken: 'refresh-b' });
+        return seedUsageCache(home, { sessionUsage: 5, tokenHash: fingerprint('refresh-a') });
+    }
+
+    function profileBody(accountUuid: string): string {
+        return JSON.stringify({
+            account: { uuid: accountUuid, email: 'user@example.com' },
+            organization: { uuid: 'organization-uuid', name: 'Example Org' }
+        });
+    }
+
+    // The cache and the account record name the first login's refresh token; the file holds its rotated one
+    function setUpRotatedSameAccount(home: TokenHome): ReturnType<typeof seedUsageCache> {
+        writeUsageCredentials(home.claudeConfig, { accessToken: 'access-b', refreshToken: 'refresh-b' });
+        fs.mkdirSync(path.join(home.home, '.cache', 'ccstatusline'), { recursive: true });
+        fs.writeFileSync(path.join(home.home, '.cache', 'ccstatusline', 'usage-account.json'), JSON.stringify([
+            { tokenHash: fingerprint('refresh-a'), accountKey: `account:${fingerprint('organization-uuid/account-uuid')}` }
+        ]));
+        return seedUsageCache(home, { sessionUsage: 5, tokenHash: fingerprint('refresh-a') });
+    }
+
+    function lockUntil(home: TokenHome, untilMs: number): void {
+        fs.writeFileSync(usageFilePath(home, 'lock'), JSON.stringify({
+            blockedUntil: Math.floor(untilMs / 1000),
+            error: 'rate-limited'
+        }));
+    }
+
+    function servedThroughLockWhileKeychainFails(statement: string): void {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome(`keychain-lock-${statement.replace(/\W+/g, '-')}`);
+            const { mtimeMs } = setUpSecondLoginFile(home);
+            failKeychainWith(home, statement);
+            const renderNowMs = mtimeMs + 200000;
+            lockUntil(home, renderNowMs + 3600000);
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: renderNowMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage']
+            });
+
+            expect(result.first).toMatchObject({ sessionUsage: 5 });
+            expect(result.first).not.toHaveProperty('error');
+            expect(result.requestCount).toBe(0);
+        } finally {
+            harness.cleanup();
+        }
+    }
+
+    it('serves the cached values through an active lock when the keychain exits with a non-44 status', () => {
+        servedThroughLockWhileKeychainFails('exit 2');
+    });
+
+    it('serves the cached values through an active lock when the keychain read is killed by a signal', () => {
+        servedThroughLockWhileKeychainFails('kill -TERM $$');
+    });
+
+    it('sends no request and leaves the cache unchanged while the keychain read fails and the lock is clear', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-fail-no-lock');
+            const { mtimeMs } = setUpSecondLoginFile(home);
+            failKeychainWith(home, 'exit 2');
+            const cacheBefore = fs.readFileSync(usageFilePath(home, 'json'), 'utf8');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: mtimeMs + 200000,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage']
+            });
+
+            expect(result.first).toMatchObject({ sessionUsage: 5 });
+            expect(result.requestCount).toBe(0);
+            expect(fs.readFileSync(usageFilePath(home, 'json'), 'utf8')).toBe(cacheBefore);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('keeps the existing fallback to the credentials file when the keychain item is missing (exit 44)', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-missing-44');
+            const { mtimeMs } = setUpSecondLoginFile(home);
+            failKeychainWith(home, 'exit 44');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'success',
+                nowMs: mtimeMs + 200000,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                responseBody: usageBody
+            });
+
+            expect(result.requestCount).toBe(1);
+            expect(result.first).toMatchObject({ sessionUsage: 42 });
+            // The file's login is the one that was fetched and cached
+            expect(result.cacheTokenHash).toBe(fingerprint('refresh-b'));
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('uses the credentials file when the keychain is unavailable and there is no cache', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-unavailable-no-cache');
+            writeUsageCredentials(home.claudeConfig, { accessToken: 'access-b', refreshToken: 'refresh-b' });
+            failKeychainWith(home, 'exit 2');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'success',
+                nowMs: Date.now(),
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                responseBody: usageBody
+            });
+
+            expect(result.requestCount).toBe(1);
+            expect(result.first).toMatchObject({ sessionUsage: 42 });
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('uses the credentials file when the keychain is unavailable and the cache is over an hour old', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-unavailable-old-cache');
+            const { mtimeMs, cacheFile } = setUpSecondLoginFile(home);
+            const twoHoursAgoSeconds = (mtimeMs - 7200000) / 1000;
+            fs.utimesSync(cacheFile, twoHoursAgoSeconds, twoHoursAgoSeconds);
+            failKeychainWith(home, 'exit 2');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'success',
+                nowMs: mtimeMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                responseBody: usageBody
+            });
+
+            expect(result.requestCount).toBe(1);
+            expect(result.first).toMatchObject({ sessionUsage: 42 });
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('returns an error without a request from the sampler while the keychain read fails and only another login is cached', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-sampler-unverified');
+            const { mtimeMs } = setUpSecondLoginFile(home);
+            failKeychainWith(home, 'exit 2');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                entrypoint: 'fetchFreshUsageData',
+                home: home.home,
+                mode: 'success',
+                nowMs: mtimeMs + 60000,
+                pathDir: home.bin,
+                responseBody: usageBody
+            });
+
+            expect(result.first).toEqual({ kind: 'error', error: 'no-credentials' });
+            expect(result.requestCount).toBe(0);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    // R1: a sampler without a login must not look alive, or renders keep a frozen cache
+    it('writes no sampler heartbeat on a tick without credentials, so a render with a stale same-account cache requests', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('sampler-no-credentials');
+            writeUsageCredentials(home.claudeConfig, { accessToken: 'access-a', refreshToken: 'refresh-a' });
+            const { mtimeMs } = seedUsageCache(home, { sessionUsage: 5, tokenHash: fingerprint('refresh-a') });
+            const renderNowMs = mtimeMs + 200000;
+            // The tick runs with no credentials at all
+            fs.rmSync(path.join(home.claudeConfig, '.credentials.json'));
+            failKeychainWith(home, 'exit 44');
+            const tick = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                entrypoint: 'fetchFreshUsageData',
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: renderNowMs - 10000,
+                pathDir: home.bin
+            });
+            expect(tick.first).toEqual({ kind: 'error', error: 'no-credentials' });
+            expect(fs.existsSync(usageFilePath(home, 'sampler'))).toBe(false);
+
+            writeUsageCredentials(home.claudeConfig, { accessToken: 'access-a', refreshToken: 'refresh-a' });
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'success',
+                nowMs: renderNowMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                responseBody: usageBody
+            });
+
+            expect(result.requestCount).toBe(1);
+            expect(result.first).toMatchObject({ sessionUsage: 42 });
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    // R2: the sampler can write the cache while this render waits on the keychain
+    it('serves a cache a few seconds ahead of the render clock while the keychain read fails', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-cache-ahead');
+            const { mtimeMs } = setUpSecondLoginFile(home);
+            failKeychainWith(home, 'exit 2');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: mtimeMs - 5000,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage']
+            });
+
+            expect(result.first).toMatchObject({ sessionUsage: 5 });
+            expect(result.first).not.toHaveProperty('error');
+            expect(result.requestCount).toBe(0);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    // R3: a cache missing the requested fields is shown with the keychain's error, not refetched
+    it('serves an incomplete cache with a timeout error, without a request or a cache write, while the keychain read fails', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-incomplete-cache');
+            writeUsageCredentials(home.claudeConfig, { accessToken: 'access-b', refreshToken: 'refresh-b' });
+            const { mtimeMs, cacheFile } = seedUsageCache(home, { weeklyUsage: 17, tokenHash: fingerprint('refresh-a') });
+            failKeychainWith(home, 'exit 2');
+            const cacheBefore = fs.readFileSync(cacheFile, 'utf8');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: mtimeMs + 60000,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage']
+            });
+
+            expect(result.first).toMatchObject({ weeklyUsage: 17, error: 'timeout' });
+            expect(result.requestCount).toBe(0);
+            expect(fs.readFileSync(cacheFile, 'utf8')).toBe(cacheBefore);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    // R4: a rotated file login is checked with one leased profile lookup, like any other
+    it('verifies a rotated file login through its one profile lookup and fetches when it is the same account', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-rotated-same-account');
+            const { mtimeMs } = setUpRotatedSameAccount(home);
+            failKeychainWith(home, 'exit 2');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'success',
+                nowMs: mtimeMs + 200000,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                responseBody: usageBody,
+                profileReply: { mode: 'success', responseBody: profileBody('account-uuid') }
+            });
+
+            expect(result.profileRequestCount).toBe(1);
+            expect(result.requestCount).toBe(1);
+            expect(result.first).toMatchObject({ sessionUsage: 42 });
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('serves the cache without a usage request when the rotated file login cannot be looked up', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-rotated-lookup-fails');
+            const { mtimeMs } = setUpRotatedSameAccount(home);
+            failKeychainWith(home, 'exit 2');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: mtimeMs + 200000,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                profileReply: { mode: 'error' }
+            });
+
+            expect(result.profileRequestCount).toBe(1);
+            expect(result.requestCount).toBe(0);
+            expect(result.first).toMatchObject({ sessionUsage: 5 });
+            expect(result.first).not.toHaveProperty('error');
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    // R5: the file's login is not the one the cache belongs to, so no account may be booked for it
+    it('reports no account for a served unverified cache', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('keychain-unverified-account');
+            const { mtimeMs } = setUpSecondLoginFile(home);
+            failKeychainWith(home, 'exit 2');
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: mtimeMs + 60000,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                profileReply: { mode: 'error' }
+            });
+
+            expect(result.first).toMatchObject({ sessionUsage: 5 });
+            expect(result.requestCount).toBe(0);
+            expect(result.accountKey).toBeNull();
+        } finally {
+            harness.cleanup();
+        }
+    });
+});
+
+describe('usage API request pacing across processes', PROBE_SUITE_OPTIONS, () => {
+    const usageBody = JSON.stringify({
+        five_hour: { utilization: 42, resets_at: '2030-01-01T00:00:00.000Z' },
+        seven_day: { utilization: 17, resets_at: '2030-01-07T00:00:00.000Z' }
+    });
+
+    function fingerprint(token: string): string {
+        return createHash('sha256').update(token).digest('hex').slice(0, 16);
+    }
+
+    function usageRequestsLogged(home: TokenHome): number {
+        const logPath = path.join(home.home, 'usage-requests.log');
+        return fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).length : 0;
+    }
+
+    function readLock(home: TokenHome): { blockedUntil: number; error?: string; consecutiveRateLimits?: number } {
+        return JSON.parse(fs.readFileSync(usageFilePath(home, 'lock'), 'utf8')) as { blockedUntil: number; error?: string; consecutiveRateLimits?: number };
+    }
+
+    function writeHeartbeat(home: TokenHome, atMs: number): void {
+        fs.mkdirSync(path.join(home.home, '.cache', 'ccstatusline'), { recursive: true });
+        fs.writeFileSync(usageFilePath(home, 'sampler'), JSON.stringify({ atMs }));
+    }
+
+    it('lets exactly one of several concurrent processes request the usage API past an expired lock, in every round', async () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('concurrent-requests');
+            fs.mkdirSync(path.join(home.home, '.cache', 'ccstatusline'), { recursive: true });
+
+            // Each round starts six processes at one moment, with the lock expired and no cache
+            for (let round = 0; round < 3; round++) {
+                const nowMs = Date.now();
+                const requestsBefore = usageRequestsLogged(home);
+                fs.rmSync(usageFilePath(home, 'json'), { force: true });
+                fs.writeFileSync(usageFilePath(home, 'lock'), JSON.stringify({ blockedUntil: Math.floor(nowMs / 1000) - 10, error: 'rate-limited' }));
+
+                const results = await harness.runProbesConcurrently(Array.from({ length: 6 }, () => ({
+                    claudeConfigDir: home.claudeConfig,
+                    home: home.home,
+                    mode: 'success' as const,
+                    nowMs,
+                    pathDir: home.bin,
+                    requiredFields: ['sessionUsage'],
+                    responseBody: usageBody,
+                    // Holds the reply back so the first request is still in flight while the others start
+                    responseDelayMs: 1000,
+                    startAtMs: nowMs + 4000
+                })));
+
+                expect(usageRequestsLogged(home) - requestsBefore).toBe(1);
+                expect(results.filter(result => result.requestCount > 0)).toHaveLength(1);
+            }
+        } finally {
+            harness.cleanup();
+        }
+    }, 180_000);
+
+    it('grows the rate-limit backoff with consecutive 429s and starts again after a success', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('growing-backoff');
+            const rateLimitedAt = (probeNowMs: number): void => {
+                harness.runProbe({
+                    claudeConfigDir: home.claudeConfig,
+                    home: home.home,
+                    mode: 'status',
+                    statusCode: 429,
+                    nowMs: probeNowMs,
+                    pathDir: home.bin,
+                    requiredFields: ['sessionUsage']
+                });
+            };
+
+            let at = Date.now();
+            const delays: number[] = [];
+            for (let attempt = 0; attempt < 4; attempt++) {
+                rateLimitedAt(at);
+                const lock = readLock(home);
+                delays.push(lock.blockedUntil - Math.floor(at / 1000));
+                at = (lock.blockedUntil + 1) * 1000;
+            }
+            expect(delays).toEqual([300, 600, 900, 900]);
+
+            harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'success',
+                nowMs: at,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                responseBody: usageBody
+            });
+            expect(fs.existsSync(usageFilePath(home, 'lock'))).toBe(false);
+
+            // The cache from that success is past CACHE_MAX_AGE by then
+            const afterSuccess = at + 200000;
+            rateLimitedAt(afterSuccess);
+            expect(readLock(home).blockedUntil - Math.floor(afterSuccess / 1000)).toBe(300);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('honours a server Retry-After longer than the growing backoff', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('long-retry-after');
+            const nowMs = Date.now();
+            harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'status',
+                statusCode: 429,
+                responseHeaders: { 'retry-after': '3600' },
+                nowMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage']
+            });
+
+            expect(readLock(home).blockedUntil - Math.floor(nowMs / 1000)).toBe(3600);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('reads a lock file written before the rate-limit count existed', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('old-format-lock');
+            const nowMs = Date.now();
+            fs.mkdirSync(path.join(home.home, '.cache', 'ccstatusline'), { recursive: true });
+            fs.writeFileSync(usageFilePath(home, 'lock'), JSON.stringify({ blockedUntil: Math.floor(nowMs / 1000) + 600, error: 'rate-limited' }));
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage']
+            });
+
+            expect(result.first).toEqual({ error: 'rate-limited' });
+            expect(result.requestCount).toBe(0);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('records a sampler heartbeat on every tick, including a failed one', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('heartbeat-tick');
+            const tickNowMs = Date.now();
+            harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                entrypoint: 'fetchFreshUsageData',
+                home: home.home,
+                mode: 'status',
+                statusCode: 429,
+                nowMs: tickNowMs,
+                pathDir: home.bin
+            });
+
+            expect(JSON.parse(fs.readFileSync(usageFilePath(home, 'sampler'), 'utf8'))).toEqual({ atMs: tickNowMs });
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('serves the stale same-account cache without a request while the sampler is alive', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('sampler-alive');
+            writeUsageCredentials(home.claudeConfig, { accessToken: 'access-a', refreshToken: 'refresh-a' });
+            const { mtimeMs } = seedUsageCache(home, { sessionUsage: 5, tokenHash: fingerprint('refresh-a') });
+            const renderNowMs = mtimeMs + 200000;
+            writeHeartbeat(home, renderNowMs - 10000);
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'unexpected',
+                nowMs: renderNowMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage']
+            });
+
+            expect(result.first).toMatchObject({ sessionUsage: 5 });
+            expect(result.first).not.toHaveProperty('error');
+            expect(result.requestCount).toBe(0);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('requests when the sampler heartbeat has expired', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('sampler-expired');
+            writeUsageCredentials(home.claudeConfig, { accessToken: 'access-a', refreshToken: 'refresh-a' });
+            const { mtimeMs } = seedUsageCache(home, { sessionUsage: 5, tokenHash: fingerprint('refresh-a') });
+            const renderNowMs = mtimeMs + 200000;
+            writeHeartbeat(home, renderNowMs - 400000);
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'success',
+                nowMs: renderNowMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                responseBody: usageBody
+            });
+
+            expect(result.requestCount).toBe(1);
+            expect(result.first).toMatchObject({ sessionUsage: 42 });
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it('requests when the sampler is alive but the cache lacks the required fields', () => {
+        const harness = createProbeHarness();
+
+        try {
+            const home = harness.createTokenHome('sampler-no-usable-cache');
+            writeUsageCredentials(home.claudeConfig, { accessToken: 'access-a', refreshToken: 'refresh-a' });
+            const { mtimeMs } = seedUsageCache(home, { weeklyUsage: 17, tokenHash: fingerprint('refresh-a') });
+            const renderNowMs = mtimeMs + 200000;
+            writeHeartbeat(home, renderNowMs - 10000);
+
+            const result = harness.runProbe({
+                claudeConfigDir: home.claudeConfig,
+                home: home.home,
+                mode: 'success',
+                nowMs: renderNowMs,
+                pathDir: home.bin,
+                requiredFields: ['sessionUsage'],
+                responseBody: usageBody
+            });
+
+            expect(result.requestCount).toBe(1);
+            expect(result.first).toMatchObject({ sessionUsage: 42 });
+        } finally {
+            harness.cleanup();
+        }
     });
 });
 
@@ -3891,7 +4743,7 @@ describe('parseUsageApiResponse limits[] fallback (#503)', () => {
 
 // The sampler's entry point: it always wants a live reading, but must still
 // share the one API budget (usage.lock) and the one cache (usage.json).
-describe('fetchFreshUsageData', () => {
+describe('fetchFreshUsageData', PROBE_SUITE_OPTIONS, () => {
     const nowMs = 2200000000000;
     const nowSeconds = Math.floor(nowMs / 1000);
     const fresh = 'fetchFreshUsageData' as const;
@@ -4025,7 +4877,8 @@ describe('fetchFreshUsageData', () => {
             expect(result.requestCount).toBe(1);
             expect(parseLockContents(result.lockContents)).toEqual({
                 blockedUntil: nowSeconds + 3600,
-                error: 'rate-limited'
+                error: 'rate-limited',
+                consecutiveRateLimits: 1
             });
         } finally {
             harness.cleanup();

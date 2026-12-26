@@ -12,6 +12,8 @@ export interface UsageData {
     sessionResetAt?: string; // five_hour.resets_at
     weeklyUsage?: number;   // seven_day.utilization (percentage)
     weeklyResetAt?: string; // seven_day.resets_at
+    /** 'month' when the weekly fields hold a monthly quota (kimi monthly fallback). */
+    weeklyPeriod?: 'month';
     weeklySonnetUsage?: number;   // seven_day_sonnet.utilization (percentage)
     weeklySonnetResetAt?: string; // seven_day_sonnet.resets_at
     weeklyOpusUsage?: number;     // seven_day_opus.utilization (percentage)
@@ -42,7 +44,7 @@ export interface UsageWindowMetrics {
 
 // Fields a usage fetch can supply and the cache stores. extraUsageUsedToday is
 // worked out from them per render, so it can't be required from a fetch.
-export type UsageDataField = Exclude<keyof UsageData, 'error' | 'extraUsageUsedToday' | 'apiSessionUsage' | 'sessionUsageObservedAtMs'>;
+export type UsageDataField = Exclude<keyof UsageData, 'error' | 'extraUsageUsedToday' | 'apiSessionUsage' | 'sessionUsageObservedAtMs' | 'weeklyPeriod'>;
 
 // Fields that exist only in the statusline payload, never in the usage API
 // response or its on-disk cache.

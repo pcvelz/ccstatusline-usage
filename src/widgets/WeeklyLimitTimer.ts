@@ -78,6 +78,9 @@ export class WeeklyLimitTimerWidget extends LimitTimerWidget {
 
     protected getLimitInMs(context: RenderContext): number | null {
         const data = context.usageData ?? {};
+        if (data.weeklyPeriod === 'month') {
+            return null;
+        }
         const percent = data[this.config.usageField];
         const resetAt = getResetAt(data, this.config);
         if (percent === undefined || resetAt === undefined) {

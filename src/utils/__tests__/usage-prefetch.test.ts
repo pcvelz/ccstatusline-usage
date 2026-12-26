@@ -169,6 +169,17 @@ describe('usage prefetch', () => {
         expect(mockFetchUsage.mock.calls.length).toBe(1);
     });
 
+    it('keeps the API weeklyPeriod month marker when the payload supplies no weekly value', async () => {
+        mockFetchUsage.mockResolvedValue({ weeklyUsage: 30, weeklyPeriod: 'month', provider: 'kimi' });
+
+        const lines = makeLines([{ id: '1', type: 'weekly-usage' }]);
+
+        const usageData = await prefetchUsageDataIfNeeded(lines, {});
+
+        expect(usageData?.weeklyPeriod).toBe('month');
+        expect(usageData?.weeklyUsage).toBe(30);
+    });
+
     it('merges reset-only rate_limits data with API usage data', async () => {
         mockFetchUsage.mockResolvedValue({ sessionUsage: 42 });
 

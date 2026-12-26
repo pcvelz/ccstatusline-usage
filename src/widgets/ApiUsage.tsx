@@ -191,11 +191,11 @@ export class SessionUsageWidget implements Widget {
             return cost === undefined ? null : formatSpendValue(item, context, settings, 'Session', 'S', cost);
         }
 
+        // A valid session value renders even when the same response carries an error
+        // for another window; the error only stands in for a missing value.
         const data = context.usageData ?? {};
-        if (data.error)
-            return getUsageErrorMessage(data.error);
         if (data.sessionUsage === undefined)
-            return null;
+            return data.error ? getUsageErrorMessage(data.error) : null;
 
         const provider = resolveProvider(getModelId(context)).name;
         if (provider === 'null')
@@ -284,7 +284,8 @@ export class WeeklyUsageWidget implements Widget {
         const weeklyPercent = estimate !== null && Math.floor(estimate) === data.weeklyUsage
             ? truncateToDecimals(estimate, settings.weeklyEstimateDecimals)
             : data.weeklyUsage;
-        return formatUsageBar('Weekly', 'W', weeklyPercent, size, settings.weeklyEstimateDecimals);
+        const isMonthPeriod = context.usageData?.weeklyPeriod === 'month';
+        return formatUsageBar(isMonthPeriod ? 'Month' : 'Weekly', isMonthPeriod ? 'Mo' : 'W', weeklyPercent, size, settings.weeklyEstimateDecimals);
     }
 
     supportsRawValue(): boolean { return false; }
@@ -312,9 +313,6 @@ export class ResetTimerWidget implements Widget {
         }
 
         const data = context.usageData ?? {};
-        if (data.error)
-            return getUsageErrorMessage(data.error);
-
         if (resolveProvider(getModelId(context)).name === 'null')
             return null;
 
@@ -322,7 +320,8 @@ export class ResetTimerWidget implements Widget {
         // Session hitting 100% alone doesn't count — session resets on its own 5-hour cycle,
         // so keep showing the session timer until weekly is also exhausted.
         // No [1m] model charges extra usage anymore (all context-window betas are included in-plan).
-        const extraActive = data.extraUsageEnabled && data.extraUsageUsed !== undefined && data.extraUsageLimit !== undefined
+        const extraActive = data.weeklyPeriod !== 'month'
+            && data.extraUsageEnabled && data.extraUsageUsed !== undefined && data.extraUsageLimit !== undefined
             && data.weeklyUsage !== undefined && data.weeklyUsage >= 100;
 
         if (extraActive) {
@@ -335,8 +334,9 @@ export class ResetTimerWidget implements Widget {
             // No weekly reset data — fall through to session timer below.
         }
 
+        // The session timer needs its reset time; the error only stands in for a missing one
         if (!data.sessionResetAt)
-            return null;
+            return data.error ? getUsageErrorMessage(data.error) : null;
 
         try {
             const resetTime = new Date(data.sessionResetAt).getTime();

@@ -359,6 +359,10 @@ function mergeUsageData(rateLimitsData: UsageData | null, apiData: UsageData): U
     return {
         ...pickDefinedUsageFields(apiData),
         ...pickDefinedUsageFields(rateLimitsData),
+        // Keep the month marker only while the API's weekly percent survives the merge.
+        ...(apiData.weeklyPeriod !== undefined && rateLimitsData?.weeklyUsage === undefined
+            ? { weeklyPeriod: apiData.weeklyPeriod }
+            : {}),
         ...(apiData.error ? { error: apiData.error } : {})
     };
 }

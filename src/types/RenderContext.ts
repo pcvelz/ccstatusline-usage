@@ -18,6 +18,7 @@ export interface RenderUsageData {
     sessionResetAt?: string;
     weeklyUsage?: number;
     weeklyResetAt?: string;
+    weeklyPeriod?: 'month';
     weeklySonnetUsage?: number;
     weeklySonnetResetAt?: string;
     weeklyOpusUsage?: number;

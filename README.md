@@ -37,7 +37,7 @@ This fork adds API-based usage widgets beyond the upstream:
 - **Weekly Pace** - Pendulum bar showing if you're ahead or behind expected usage pace (optional Off Hours window subtracts sleep time from the expected % calc)
 - **Off Peak** - Optional widget showing peak/off-peak status with countdown timer
 - **Two-line Layout** - Session info on line 1, context on line 2
-- **Multi-provider routing** - Usage widgets dispatch per model: Anthropic models hit the usage API; Kimi Code sessions (backend `api.kimi.com/coding` or a loopback proxy in front of it) read Kimi's own 5-hour and weekly usage; other opencode/local models (GLM, Kimi, MiniMax, Qwen, Ollama) skip the fetch and gracefully hide usage bars while keeping the real-time context bar.
+- **Multi-provider routing** - Usage widgets dispatch per model: Anthropic models hit the usage API; Kimi Code sessions (backend `api.kimi.com/coding` or a loopback proxy in front of it) read Kimi's own 5-hour and weekly or monthly usage; other opencode/local models (GLM, Kimi, MiniMax, Qwen, Ollama) skip the fetch and gracefully hide usage bars while keeping the real-time context bar.
 
 <br />
 
@@ -182,6 +182,12 @@ For pinned installs, launch the TUI with `npx -y ccstatusline-usage@latest` or `
 </details>
 
 ## 🆕 Recent Updates
+
+### [v2.5.15](https://github.com/pcvelz/ccstatusline-usage/releases/tag/v2.5.15) - Usage values survive rate limits
+
+- [pcvelz/ccstatusline-usage](https://github.com/pcvelz/ccstatusline-usage): **Last good values instead of `[Rate limited]` (bug fix)** - a macOS keychain read that failed or timed out, for example under heavy load, could make the cached usage look like another account's, so during a rate limit the widgets showed `[Rate limited]` and the Fable bar a false `0.0%`. A failed read now keeps the last good values for up to an hour, and a token refresh of the same account keeps them too; switching to another account still clears them at once. Session, Reset Timer and Weekly Pace show their value whenever they have it, and an error only when they don't.
+- [pcvelz/ccstatusline-usage](https://github.com/pcvelz/ccstatusline-usage): **Fewer usage requests with many parallel sessions** - only one process at a time asks the usage API, repeated rate limits back off for 5, 10 and then 15 minutes (a longer `Retry-After` is honoured), and sessions leave the requests to the usage sampler while it runs.
+- [pcvelz/ccstatusline-usage](https://github.com/pcvelz/ccstatusline-usage): **Kimi monthly quota (bug fix)** - Kimi Code now reports a monthly quota instead of a 7-day one, which hid the Weekly bar. The bar now shows it as `Month: [█████░░░░░░░░░░░] 30.1%` (compact `Mo:`), and the widgets that calculate over a 7-day week (Weekly Pace, Weekly Reset Timer, the weekly limit timers) hide for it.
 
 ### [v2.5.14](https://github.com/pcvelz/ccstatusline-usage/releases/tag/v2.5.14) - API billing alongside a subscription
 

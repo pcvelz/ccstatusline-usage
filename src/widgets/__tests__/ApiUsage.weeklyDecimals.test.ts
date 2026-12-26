@@ -68,3 +68,29 @@ describe('WeeklyUsageWidget decimals (estimate off)', () => {
         expect(out).toMatch(/ 12\.0%$/);
     });
 });
+
+describe('WeeklyUsageWidget monthly period label', () => {
+    const settings: Settings = { ...DEFAULT_SETTINGS, weeklyEstimate: false };
+
+    it('renders Month instead of Weekly when weeklyPeriod is month', () => {
+        const context: RenderContext = {
+            usageData: { weeklyUsage: 30.14, weeklyPeriod: 'month' },
+            terminalWidth: 200,
+            isPreview: false,
+            data: { model: { id: 'kimi-for-coding' } }
+        };
+
+        expect(new WeeklyUsageWidget().render(BASE_ITEM, context, settings)).toBe('Month: [█████░░░░░░░░░░░] 30.1%');
+    });
+
+    it('renders the short Mo label on mobile when weeklyPeriod is month', () => {
+        const context: RenderContext = {
+            usageData: { weeklyUsage: 30.14, weeklyPeriod: 'month' },
+            terminalWidth: 100,
+            isPreview: false,
+            data: { model: { id: 'kimi-for-coding' } }
+        };
+
+        expect(new WeeklyUsageWidget().render(BASE_ITEM, context, settings)).toBe('Mo: [█░░░] 30.1%');
+    });
+});

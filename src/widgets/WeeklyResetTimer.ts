@@ -215,6 +215,10 @@ export class WeeklyResetTimerWidget implements Widget {
         }
 
         const usageData = context.usageData ?? {};
+        // Monthly quotas do not fit the 7-day window math; hide instead of clamping to 7 days.
+        if (usageData.weeklyPeriod === 'month') {
+            return null;
+        }
         const window = resolveWeeklyUsageWindow(usageData);
 
         if (!window) {
