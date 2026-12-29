@@ -46,9 +46,10 @@ function renderLine(
     options: { settings?: Partial<Settings>; terminalWidth?: number } = {}
 ): string {
     const settings = createSettings(options.settings);
+    // Fixed width so the renderer never measures the real terminal pane.
     const context: RenderContext = {
         isPreview: false,
-        terminalWidth: options.terminalWidth
+        terminalWidth: options.terminalWidth ?? 200
     };
 
     const preRenderedLines = preRenderAllWidgets([widgets], settings, context);

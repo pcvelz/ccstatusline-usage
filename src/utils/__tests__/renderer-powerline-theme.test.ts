@@ -37,10 +37,12 @@ function renderLine(settings: Settings, globalPowerlineThemeIndex: number): stri
         type: 'custom-text',
         customText: 'tail'
     }];
+    // Fixed width so the renderer never measures the real terminal pane.
     const context: RenderContext = {
         isPreview: false,
         lineIndex: 1,
-        globalPowerlineThemeIndex
+        globalPowerlineThemeIndex,
+        terminalWidth: 200
     };
     const preRenderedLines = preRenderAllWidgets([widgets], settings, context);
     const preCalculatedMaxWidths = calculateMaxWidthsFromPreRendered(preRenderedLines, settings);
