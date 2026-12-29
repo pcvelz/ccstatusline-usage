@@ -761,8 +761,14 @@ describe('App save guard for an invalid settings.json', () => {
             await pressKey(rendered, KEYS.ctrlS, 'is preserved on disk');
             await pressKey(rendered, KEYS.enter, '✓ Configuration saved');
             expect(rendered.getFrame()).toContain('Edit Line 1');
-            const saved = JSON.parse(fs.readFileSync(sandbox.settingsPath, 'utf-8')) as { lines: unknown };
-            expect(Array.isArray(saved.lines)).toBe(true);
+            const saved = JSON.parse(fs.readFileSync(sandbox.settingsPath, 'utf-8')) as {
+                version?: number;
+                lines?: unknown;
+            };
+            expect(saved.version).toBe(CURRENT_VERSION);
+            // The editor held the untouched default layout, which is no longer
+            // frozen into the file: it follows the app default instead
+            expect('lines' in saved).toBe(false);
         } finally {
             rendered.cleanup();
         }

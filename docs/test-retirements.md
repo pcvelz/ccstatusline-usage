@@ -7,6 +7,10 @@ A test file whose `expect(` count went down must be listed here by its
 backticked path with the reason (the `###` file headings count). Entries must
 be backticked: the gate matches `` `title` `` / `` `path` ``, not bare text.
 
+## v2.5.15 -> v2.5.16
+
+- `writes defaults when settings file does not exist`: semantics deliberately replaced - the first run no longer copies the defaults into settings.json, because that froze the layout. Replaced by "returns defaults in memory when settings file does not exist, without writing anything" (same default-value assertions, plus no file or directory created).
+
 ## v2.5.11 -> upstream merge (32 commits)
 
 - `gives ASCII control characters no width`: upstream a58e148 (#781) prints a tab as one space instead of a tab-stop width, so a tab now measures 1; replaced by "counts a tab as one column, the space it is printed as" (tab) and "gives other ASCII control characters no width" (DEL).

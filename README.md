@@ -183,6 +183,10 @@ For pinned installs, launch the TUI with `npx -y ccstatusline-usage@latest` or `
 
 ## 🆕 Recent Updates
 
+### [v2.5.16](https://github.com/pcvelz/ccstatusline-usage/releases/tag/v2.5.16) - New default widgets reach existing installs
+
+- [pcvelz/ccstatusline-usage](https://github.com/pcvelz/ccstatusline-usage): **New default widgets reach existing installs (bug fix)** - the first run copied the default layout into `settings.json`, so later widgets never showed up. The layout is now saved only when you change it, and old untouched layouts switch to the current default (original kept as `.bak`).
+
 ### [v2.5.15](https://github.com/pcvelz/ccstatusline-usage/releases/tag/v2.5.15) - Usage values survive rate limits
 
 - [pcvelz/ccstatusline-usage](https://github.com/pcvelz/ccstatusline-usage): **Last good values instead of `[Rate limited]` (bug fix)** - a macOS keychain read that failed or timed out, for example under heavy load, could make the cached usage look like another account's, so during a rate limit the widgets showed `[Rate limited]` and the Fable bar a false `0.0%`. A failed read now keeps the last good values for up to an hour, and a token refresh of the same account keeps them too; switching to another account still clears them at once. Session, Reset Timer and Weekly Pace show their value whenever they have it, and an error only when they don't.

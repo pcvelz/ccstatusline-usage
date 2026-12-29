@@ -22,6 +22,7 @@ import {
 import type { ImportValidationResult } from '../config';
 import { ensureDir } from '../config';
 import type { SkippedWidgetHooks } from '../hooks';
+import { LEGACY_DEFAULT_LAYOUTS } from '../legacy-default-layouts';
 
 // Unique per run, so test runs going at once don't delete each other's files
 const MOCK_HOME_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ccstatusline-config-test-home-'));
@@ -108,28 +109,39 @@ describe('config utilities', () => {
         initConfigPath();
     });
 
-    it('writes defaults when settings file does not exist', async () => {
-        const { settingsPath } = getSettingsPaths();
+    it('returns defaults in memory when settings file does not exist, without writing anything', async () => {
+        const { settingsPath, configDir } = getSettingsPaths();
 
         const settings = await loadSettings();
 
         expect(settings.version).toBe(CURRENT_VERSION);
-        expect(fs.existsSync(settingsPath)).toBe(true);
-
-        const onDisk = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as {
-            version?: number;
-            lines?: unknown[];
-        };
-        expect(onDisk.version).toBe(CURRENT_VERSION);
-        expect(Array.isArray(onDisk.lines)).toBe(true);
+        expect(settings.lines).toEqual(DEFAULT_SETTINGS.lines);
+        // The defaults live in the app: nothing is created, not even the directory,
+        // and nothing is announced on stderr (status lines render every few seconds)
+        expect(fs.existsSync(settingsPath)).toBe(false);
+        expect(fs.existsSync(configDir)).toBe(false);
         expect(settings.gitCacheTtlSeconds).toBe(5);
-        expect((onDisk as { gitCacheTtlSeconds?: number }).gitCacheTtlSeconds).toBe(5);
         // Custom command caching is opt-in, so an untouched install keeps running
         // the command on every repaint.
         expect(settings.customCommandCacheTtlSeconds).toBe(0);
-        expect(consoleErrorSpy).toHaveBeenCalledWith(
-            expect.stringContaining('Default settings written to')
-        );
+        expect(consoleErrorSpy).not.toHaveBeenCalled();
+    });
+
+    it('writes installation metadata on a missing file without a frozen layout', async () => {
+        const { settingsPath } = getSettingsPaths();
+
+        await saveInstallationMetadata({ method: 'pinned' });
+
+        const onDisk = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as {
+            version?: number;
+            lines?: unknown;
+            customLayout?: boolean;
+            installation?: { method?: string };
+        };
+        expect(onDisk.version).toBe(CURRENT_VERSION);
+        expect(onDisk.installation?.method).toBe('pinned');
+        expect('lines' in onDisk).toBe(false);
+        expect('customLayout' in onDisk).toBe(false);
     });
 
     it('exports the provided in-memory settings instead of reloading stale settings from disk', async () => {
@@ -1010,7 +1022,7 @@ describe('config utilities', () => {
     });
 
     it('leaves getConfigLoadError null on first-run (no file)', async () => {
-        // No file written — loadSettings triggers writeDefaultSettings
+        // No file — loadSettings returns the built-in defaults without writing
         await loadSettings();
 
         expect(getConfigLoadError()).toBeNull();
@@ -1123,5 +1135,202 @@ describe('config utilities', () => {
         expect(validation.data.flexMode).toBe('full-until-compact');
         expect(validation.data.compactThreshold).toBe(75);
         expect(validation.presentKeys).toEqual(['version', 'globalBold', 'flexMode', 'compactThreshold']);
+    });
+
+    it('omits lines when saving the default layout and stamps a custom one', async () => {
+        const { settingsPath } = getSettingsPaths();
+
+        await saveSettings({ ...DEFAULT_SETTINGS });
+
+        const savedDefault = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>;
+        expect('lines' in savedDefault).toBe(false);
+        expect('customLayout' in savedDefault).toBe(false);
+        expect(savedDefault.version).toBe(CURRENT_VERSION);
+
+        const custom = { ...DEFAULT_SETTINGS, lines: [[{ id: 'widget-1', type: 'model' }]] };
+        await saveSettings(custom);
+
+        const savedCustom = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as {
+            lines?: unknown;
+            customLayout?: boolean;
+        };
+        expect(savedCustom.lines).toEqual([[{ id: 'widget-1', type: 'model' }]]);
+        expect(savedCustom.customLayout).toBe(true);
+
+        // Changing the layout back to the default drops both again
+        await saveSettings({ ...DEFAULT_SETTINGS });
+
+        const savedBack = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>;
+        expect('lines' in savedBack).toBe(false);
+        expect('customLayout' in savedBack).toBe(false);
+    });
+
+    it('cleans a v3 file holding the oldest default layout and keeps the original beside it', async () => {
+        const { settingsPath, configDir } = getSettingsPaths();
+        fs.mkdirSync(configDir, { recursive: true });
+        const original = JSON.stringify({
+            version: 3,
+            lines: LEGACY_DEFAULT_LAYOUTS[0],
+            colorLevel: 1
+        });
+        fs.writeFileSync(settingsPath, original, 'utf-8');
+
+        const settings = await loadSettings();
+
+        // The current default layout is served, the user's other settings kept
+        expect(settings.lines).toEqual(DEFAULT_SETTINGS.lines);
+        expect(settings.colorLevel).toBe(1);
+        expect(settings.updatemessage?.message).toContain('default layout updated');
+        // The v3 migration ran in the same load, so its backup covers the cleanup
+        expect(fs.readFileSync(`${settingsPath}.v3.bak`, 'utf-8')).toBe(original);
+        const onDisk = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>;
+        expect('lines' in onDisk).toBe(false);
+        expect((onDisk as { colorLevel?: number }).colorLevel).toBe(1);
+
+        // A second load changes nothing further
+        const before = fs.readFileSync(settingsPath, 'utf-8');
+        const again = await loadSettings();
+        expect(again.lines).toEqual(DEFAULT_SETTINGS.lines);
+        expect(fs.readFileSync(settingsPath, 'utf-8')).toBe(before);
+    });
+
+    it('backs up a current-version file holding an older default layout as .layout.bak', async () => {
+        const { settingsPath, configDir } = getSettingsPaths();
+        fs.mkdirSync(configDir, { recursive: true });
+        const original = JSON.stringify({
+            version: CURRENT_VERSION,
+            lines: LEGACY_DEFAULT_LAYOUTS[0],
+            globalBold: true
+        });
+        fs.writeFileSync(settingsPath, original, 'utf-8');
+
+        const settings = await loadSettings();
+
+        expect(settings.lines).toEqual(DEFAULT_SETTINGS.lines);
+        expect(settings.globalBold).toBe(true);
+        expect(fs.readFileSync(`${settingsPath}.layout.bak`, 'utf-8')).toBe(original);
+        const onDisk = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>;
+        expect('lines' in onDisk).toBe(false);
+        expect(onDisk.version).toBe(CURRENT_VERSION);
+
+        const before = fs.readFileSync(settingsPath, 'utf-8');
+        await loadSettings();
+        expect(fs.readFileSync(settingsPath, 'utf-8')).toBe(before);
+    });
+
+    it('leaves a file holding today\'s full default byte-identical, through a symlink too', async () => {
+        const { settingsPath, configDir } = getSettingsPaths();
+        const targetDir = path.join(MOCK_HOME_DIR, 'dotfiles', 'ccstatusline');
+        const targetPath = path.join(targetDir, 'settings.json');
+        fs.mkdirSync(configDir, { recursive: true });
+        fs.mkdirSync(targetDir, { recursive: true });
+        const directOriginal = JSON.stringify({ ...DEFAULT_SETTINGS, version: CURRENT_VERSION });
+        fs.writeFileSync(settingsPath, directOriginal, 'utf-8');
+
+        const direct = await loadSettings();
+
+        expect(direct.lines).toEqual(DEFAULT_SETTINGS.lines);
+        expect(fs.readFileSync(settingsPath, 'utf-8')).toBe(directOriginal);
+
+        // The same content reached through a symlink (as a dotfiles repo would)
+        fs.unlinkSync(settingsPath);
+        fs.writeFileSync(targetPath, directOriginal, 'utf-8');
+        fs.symlinkSync(targetPath, settingsPath);
+        initConfigPath(settingsPath);
+
+        const linked = await loadSettings();
+
+        expect(linked.lines).toEqual(DEFAULT_SETTINGS.lines);
+        expect(fs.lstatSync(settingsPath).isSymbolicLink()).toBe(true);
+        expect(fs.readFileSync(targetPath, 'utf-8')).toBe(directOriginal);
+        expect(fs.readdirSync(targetDir)).toEqual(['settings.json']);
+    });
+
+    it('uses the cleaned settings in memory and leaves the file untouched when the layout backup fails', async () => {
+        const { settingsPath, configDir } = getSettingsPaths();
+        fs.mkdirSync(configDir, { recursive: true });
+        const original = JSON.stringify({
+            version: CURRENT_VERSION,
+            lines: LEGACY_DEFAULT_LAYOUTS[0],
+            colorLevel: 3
+        });
+        fs.writeFileSync(settingsPath, original, 'utf-8');
+        // A directory stands where the backup goes
+        fs.mkdirSync(`${settingsPath}.layout.bak`);
+
+        const settings = await loadSettings();
+
+        expect(settings.lines).toEqual(DEFAULT_SETTINGS.lines);
+        expect(settings.colorLevel).toBe(3);
+        // No update message: counting it down would rewrite the file
+        expect(settings.updatemessage).toBeUndefined();
+        expect(fs.readFileSync(settingsPath, 'utf-8')).toBe(original);
+        expect(getConfigLoadError()).toBeNull();
+        expect(getConfigLoadNotice()).toBe('settings.json could not be backed up before updating the default layout');
+    });
+
+    it('backs up the original before a save replaces a layout cleanup held in memory', async () => {
+        const { settingsPath } = getSettingsPaths();
+        fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+        const original = JSON.stringify({
+            version: CURRENT_VERSION,
+            lines: LEGACY_DEFAULT_LAYOUTS[0],
+            colorLevel: 3
+        });
+        fs.writeFileSync(settingsPath, original, 'utf-8');
+        fs.mkdirSync(`${settingsPath}.layout.bak`);
+        const settings = await loadSettings();
+        fs.rmdirSync(`${settingsPath}.layout.bak`);
+
+        await saveSettings({ ...settings, globalBold: true });
+
+        expect(fs.readFileSync(`${settingsPath}.layout.bak`, 'utf-8')).toBe(original);
+        const saved = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as {
+            version?: number;
+            globalBold?: boolean;
+            lines?: unknown;
+        };
+        expect(saved.version).toBe(CURRENT_VERSION);
+        expect(saved.globalBold).toBe(true);
+        expect('lines' in saved).toBe(false);
+        expect(getConfigLoadNotice()).toBeNull();
+    });
+
+    it('does not record installation metadata over a layout cleanup it cannot back up', async () => {
+        const { settingsPath } = getSettingsPaths();
+        fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+        const original = JSON.stringify({
+            version: CURRENT_VERSION,
+            lines: LEGACY_DEFAULT_LAYOUTS[0]
+        });
+        fs.writeFileSync(settingsPath, original, 'utf-8');
+        fs.mkdirSync(`${settingsPath}.layout.bak`);
+
+        await saveInstallationMetadata({ method: 'pinned' });
+
+        expect(fs.readFileSync(settingsPath, 'utf-8')).toBe(original);
+    });
+
+    it('imports an old untouched export without freezing its layout', async () => {
+        const { configDir } = getSettingsPaths();
+        const importPath = path.join(configDir, 'old-untouched-export.json');
+        fs.mkdirSync(configDir, { recursive: true });
+        // What an older version wrote on first run of an untouched install
+        fs.writeFileSync(
+            importPath,
+            JSON.stringify({ version: 3, lines: LEGACY_DEFAULT_LAYOUTS[0] }),
+            'utf-8'
+        );
+
+        const validation = await validateImportFile(importPath);
+
+        expect(validation.status).toBe('valid');
+        if (validation.status !== 'valid') {
+            return;
+        }
+        expect(validation.data.lines).toEqual(DEFAULT_SETTINGS.lines);
+        expect(validation.presentKeys).not.toContain('lines');
+        const merged = applyImport(DEFAULT_SETTINGS, validation.data, 'merge', validation.presentKeys);
+        expect(merged.lines).toEqual(DEFAULT_SETTINGS.lines);
     });
 });

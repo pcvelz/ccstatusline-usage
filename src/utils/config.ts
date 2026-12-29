@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 import {
     CURRENT_VERSION,
+    DEFAULT_SETTINGS,
     SettingsSchema,
     SettingsSchema_v1,
     type InstallationMetadata,
@@ -11,6 +12,10 @@ import {
 } from '../types/Settings';
 
 import type { SkippedWidgetHooks } from './hooks';
+import {
+    deepEqual,
+    stripLegacyDefaultLayout
+} from './legacy-default-layouts';
 import {
     detectVersion,
     migrateConfig,
@@ -40,9 +45,10 @@ function getDefaultSettingsPath(): string {
 
 let settingsPath = getDefaultSettingsPath();
 let lastLoadError: string | null = null;
-// Whether the last load couldn't back up a migration: its settings are in use, but the
-// file keeps the original until a backup of it can be written (see saveSettings)
-let unsavedMigration = false;
+// What the last load holds in memory but could not back up before rewriting:
+// a migration, or a legacy default layout cleanup. The file keeps the original
+// until a backup of it can be written (see saveSettings).
+let heldChange: 'migration' | 'layout' | null = null;
 
 export function getConfigLoadError(): string | null {
     return lastLoadError;
@@ -55,13 +61,19 @@ export function resolveConfigPath(filePath?: string): string {
 
 // Why the settings in use, though the user's own, differ from what the file holds
 export function getConfigLoadNotice(): string | null {
-    return unsavedMigration ? 'settings.json could not be backed up before migrating' : null;
+    if (heldChange === 'migration') {
+        return 'settings.json could not be backed up before migrating';
+    }
+    if (heldChange === 'layout') {
+        return 'settings.json could not be backed up before updating the default layout';
+    }
+    return null;
 }
 
 export function initConfigPath(filePath?: string): void {
     settingsPath = resolveConfigPath(filePath);
-    // A migration held for the previous file doesn't apply to this one
-    unsavedMigration = false;
+    // A change held for the previous file doesn't apply to this one
+    heldChange = null;
 }
 
 export function getConfigPath(): string {
@@ -98,6 +110,10 @@ export async function ensureDir(dir: string): Promise<void> {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST')
             throw err;
     }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function getErrorCode(error: unknown): string | undefined {
@@ -180,12 +196,11 @@ async function writeSettingsJson(settings: unknown, paths: SettingsPaths): Promi
     }
 }
 
-// Before a migration rewrites the file, the original is kept beside it as
-// <file>.v<N>.bak (N being the version it was migrated from), byte for byte. It
-// gets the original's permissions, since custom commands can carry credentials, and
-// is recreated because an existing file keeps its own permissions when overwritten.
-async function writeMigrationBackup(original: Buffer, fromVersion: number, paths: SettingsPaths): Promise<void> {
-    const backupPath = `${paths.settingsPath}.v${fromVersion}.bak`;
+// Before a load-driven rewrite (a migration, or a legacy default layout cleanup)
+// replaces the file, the original is kept beside it at backupPath, byte for byte.
+// It gets the original's permissions, since custom commands can carry credentials,
+// and is recreated because an existing file keeps its own permissions when overwritten.
+async function writeBackup(original: Buffer, backupPath: string, paths: SettingsPaths): Promise<void> {
     const mode = await getReplacedFileMode(paths.settingsPath);
     try {
         await unlink(backupPath);
@@ -197,9 +212,12 @@ async function writeMigrationBackup(original: Buffer, fromVersion: number, paths
     await writeFile(backupPath, original, { mode });
 }
 
-// The bytes of settings.json and the version they'd be migrated from, or null when it
-// is missing or doesn't need migrating
-async function readUnmigratedSettings(paths: SettingsPaths): Promise<{ original: Buffer; fromVersion: number } | null> {
+// The bytes of settings.json and the backup a save must write before replacing
+// them, or null when the file holds nothing that would be lost: missing, unreadable,
+// not JSON, already migrated and not carrying a legacy default layout. A file whose
+// layout equals the CURRENT default is not backed up either: replacing it changes
+// nothing, so there is nothing to recover.
+async function readUnmigratedSettings(paths: SettingsPaths): Promise<{ original: Buffer; backupPath: string } | null> {
     let original: Buffer;
     try {
         original = await readFile(paths.settingsPath);
@@ -216,9 +234,24 @@ async function readUnmigratedSettings(paths: SettingsPaths): Promise<{ original:
     } catch {
         return null;
     }
-    return needsMigration(data, CURRENT_VERSION)
-        ? { original, fromVersion: detectVersion(data) }
-        : null;
+    if (needsMigration(data, CURRENT_VERSION)) {
+        return {
+            original,
+            backupPath: `${paths.settingsPath}.v${detectVersion(data)}.bak`
+        };
+    }
+    if (isRecord(data)) {
+        const normalized = normalizeVersionlessConfig(data);
+        const source = isRecord(normalized) ? normalized : data;
+        const cleaned = stripLegacyDefaultLayout(source);
+        if (cleaned && !deepEqual(source.lines, DEFAULT_SETTINGS.lines)) {
+            return {
+                original,
+                backupPath: `${paths.settingsPath}.layout.bak`
+            };
+        }
+    }
+    return null;
 }
 
 function inMemoryDefaults(): Settings {
@@ -227,16 +260,27 @@ function inMemoryDefaults(): Settings {
     return SettingsSchema.parse({});
 }
 
-async function writeDefaultSettings(paths: SettingsPaths): Promise<Settings> {
-    const defaults = inMemoryDefaults();
-    try {
-        await writeSettingsJson(defaults, paths);
-        console.error(`Default settings written to ${paths.settingsPath}`);
-    } catch (error) {
-        console.error('Failed to write default settings:', error);
-    }
+// Shown when a legacy default layout is replaced by the current one
+const LAYOUT_UPDATE_MESSAGE = {
+    message: 'ccstatusline: default layout updated with new widgets, launch the TUI to customize',
+    remaining: 5
+};
 
-    return defaults;
+// The shape of a Settings object written to the user's file. The layout is
+// written only when it differs from the built-in default: defaults live in the
+// app, so a file that never customized the layout keeps following them and
+// widgets added to the default later still reach that user. A saved custom
+// layout is stamped customLayout so a later default is never mistaken for an
+// old default and cleaned up. `version` is always written.
+function settingsForWrite(settings: Settings): Record<string, unknown> {
+    const forWrite: Record<string, unknown> = { ...settings, version: CURRENT_VERSION };
+    delete forWrite.customLayout;
+    if (deepEqual(settings.lines, DEFAULT_SETTINGS.lines)) {
+        delete forWrite.lines;
+    } else {
+        forWrite.customLayout = true;
+    }
+    return forWrite;
 }
 
 /**
@@ -244,23 +288,29 @@ async function writeDefaultSettings(paths: SettingsPaths): Promise<Settings> {
  *
  * Recovery contract: if the file cannot be read or fails validation, loadSettings
  * NEVER overwrites it — it returns built-in defaults in memory, records the reason
- * (see getConfigLoadError), and leaves the file untouched for the user to fix. The
- * file is written only when it is missing (first run), or when a readable config is
- * migrated to the current version AND the migrated result validates first AND the
- * original has been backed up beside it (see writeMigrationBackup). If that backup
- * can't be written, the migration is returned in memory only (see getConfigLoadNotice)
- * and the next load tries again. All writes go through writeSettingsJson, which is
- * atomic (temp file + rename).
+ * (see getConfigLoadError), and leaves the file untouched for the user to fix. A
+ * missing file returns the built-in defaults too, without writing anything: the
+ * defaults live in the app, and the user's file is created on the first save. The
+ * file is written only when a readable config is migrated to the current version,
+ * or when it still carries a legacy default layout frozen into it by an older
+ * version — and then only after the migrated/cleaned result validates first AND
+ * the original has been backed up beside it (see writeBackup). If that backup
+ * can't be written, the new settings are returned in memory only (see
+ * getConfigLoadNotice) and the next load or save tries the backup again. A file
+ * whose layout equals the CURRENT default is never rewritten for that alone, so a
+ * settings.json symlinked to config/default-settings.json stays byte-identical.
+ * All writes go through writeSettingsJson, which is atomic (temp file + rename),
+ * and follow symlinks so a linked config keeps its link.
  */
 export async function loadSettings(): Promise<Settings> {
     lastLoadError = null;
-    unsavedMigration = false;
+    heldChange = null;
     const paths = getSettingsPaths();
 
     try {
         // Check if settings file exists
         if (!fs.existsSync(paths.settingsPath))
-            return await writeDefaultSettings(paths);
+            return inMemoryDefaults();
 
         const original = await readFile(paths.settingsPath);
         const content = original.toString('utf-8');
@@ -296,6 +346,29 @@ export async function loadSettings(): Promise<Settings> {
             rawData = normalizeVersionlessConfig(rawData);
         }
 
+        // One-time cleanup of files older versions wrote with the full default
+        // layout frozen in: drop a listed legacy default layout unless the user
+        // customized on purpose, so the file follows the current default again.
+        let layoutStripped: Record<string, unknown> | null = null;
+        let linesBeforeCleanup: unknown;
+        if (isRecord(rawData)) {
+            linesBeforeCleanup = rawData.lines;
+            layoutStripped = stripLegacyDefaultLayout(rawData);
+            if (layoutStripped) {
+                rawData = layoutStripped;
+            }
+        }
+        // A listed layout that IS the current default needs no rewrite: the result
+        // is identical. This also keeps a settings.json symlinked to
+        // config/default-settings.json byte-identical.
+        const layoutWasCurrentDefault = layoutStripped !== null
+            && deepEqual(linesBeforeCleanup, DEFAULT_SETTINGS.lines);
+        if (layoutStripped && !layoutWasCurrentDefault) {
+            // Announce the new widgets the current default carries; persisted with
+            // the cleanup below, so it lands in memory and on disk together
+            rawData = { ...(rawData as Record<string, unknown>), updatemessage: LAYOUT_UPDATE_MESSAGE };
+        }
+
         // At this point, data should be in current format
         // Parse with main schema which will apply all defaults (a missing version included)
         const result = SettingsSchema.safeParse(rawData);
@@ -305,23 +378,37 @@ export async function loadSettings(): Promise<Settings> {
             return inMemoryDefaults();
         }
 
-        // Persist a migration only after the migrated result validates and the original
-        // is backed up, so a migration can never overwrite the user's file unrecoverably.
+        // What a rewrite of the file, if any, will hold and where the original is
+        // kept first. A migration always persists (its backup is enough when a
+        // legacy layout was cleaned in the same load: one write). A legacy default
+        // layout older than the current one persists on its own.
+        let toWrite: Record<string, unknown> | null = null;
+        let backupPath: string | null = null;
         if (migratedFrom !== null) {
+            toWrite = rawData as Record<string, unknown>;
+            backupPath = `${paths.settingsPath}.v${migratedFrom}.bak`;
+        } else if (layoutStripped && !layoutWasCurrentDefault) {
+            toWrite = rawData as Record<string, unknown>;
+            backupPath = `${paths.settingsPath}.layout.bak`;
+        }
+
+        // Persist a rewrite only after the new result validates and the original
+        // is backed up, so a rewrite can never overwrite the user's file unrecoverably.
+        if (toWrite !== null && backupPath !== null) {
             try {
-                await writeMigrationBackup(original, migratedFrom, paths);
+                await writeBackup(original, backupPath, paths);
             } catch {
-                // Without the backup, the migration serves this run from memory and isn't
-                // written. Its update message waits as well, since counting it down rewrites
-                // the file.
-                unsavedMigration = true;
+                // Without the backup, the new settings serve this run from memory and
+                // aren't written. The update message waits as well, since counting it
+                // down rewrites the file.
+                heldChange = migratedFrom !== null ? 'migration' : 'layout';
                 const { updatemessage, ...migrated } = result.data;
                 return {
                     ...migrated,
                     lines: upgradeLegacyWidgetTypes(migrated.lines)
                 };
             }
-            await writeSettingsJson(rawData, paths);
+            await writeSettingsJson(toWrite, paths);
         }
 
         return {
@@ -339,25 +426,19 @@ export async function loadSettings(): Promise<Settings> {
 export async function saveSettings(settings: Settings): Promise<SkippedWidgetHooks | null> {
     const paths = getSettingsPaths();
 
-    // Replacing a file whose migration is held in memory keeps its original first, and
+    // Replacing a file whose rewrite is held in memory keeps its original first, and
     // fails without writing if that still can't be done. The file is read again, as it
     // may have changed since the load: edited, which needs those bytes kept instead, or
-    // migrated by another run, which has kept its own backup that this mustn't replace.
-    if (unsavedMigration) {
+    // rewritten by another run, which has kept its own backup that this mustn't replace.
+    if (heldChange) {
         const unmigrated = await readUnmigratedSettings(paths);
         if (unmigrated) {
-            await writeMigrationBackup(unmigrated.original, unmigrated.fromVersion, paths);
+            await writeBackup(unmigrated.original, unmigrated.backupPath, paths);
         }
-        unsavedMigration = false;
+        heldChange = null;
     }
 
-    // Always include version when saving
-    const settingsWithVersion = {
-        ...settings,
-        version: CURRENT_VERSION
-    };
-
-    await writeSettingsJson(settingsWithVersion, paths);
+    await writeSettingsJson(settingsForWrite(settings), paths);
 
     // Sync widget hooks to Claude settings
     try {
@@ -420,7 +501,14 @@ export async function validateImportFile(filePath: string): Promise<ImportValida
         ? migrateConfig(parsed, CURRENT_VERSION)
         : normalizeVersionlessConfig(parsed);
 
-    const result = SettingsSchema.safeParse(migrated);
+    // Importing an export an older version wrote of an untouched install would
+    // otherwise freeze that old default layout in: clean it like a load does, so
+    // the merge keeps the current default.
+    const effective = isRecord(migrated)
+        ? stripLegacyDefaultLayout(migrated) ?? migrated
+        : migrated;
+
+    const result = SettingsSchema.safeParse(effective);
     if (!result.success) {
         return { status: 'invalid', reason: `Invalid config format: ${result.error.issues[0]?.message ?? 'unknown error'}` };
     }
@@ -428,14 +516,14 @@ export async function validateImportFile(filePath: string): Promise<ImportValida
     // The keys the file holds that survived migration: a merge applies what the
     // file sets, never the version and update message a migration adds, nor a
     // default standing in for a value the v1 migration dropped as invalid
-    const migratedKeys = new Set(Object.keys(migrated as Record<string, unknown>));
+    const migratedKeys = new Set(Object.keys(effective as Record<string, unknown>));
     const presentKeys = Object.keys(parsed as Record<string, unknown>)
         .filter((key): key is keyof Settings => migratedKeys.has(key) && key in result.data);
 
     return { status: 'valid', data: result.data, presentKeys };
 }
 
-const IMPORT_EXCLUDED_KEYS = ['installation', 'version', 'updatemessage', 'exportedBy'] as const;
+const IMPORT_EXCLUDED_KEYS = ['installation', 'version', 'updatemessage', 'exportedBy', 'customLayout'] as const;
 type ImportExcludedKey = typeof IMPORT_EXCLUDED_KEYS[number];
 
 export function applyImport(
@@ -475,23 +563,23 @@ export async function saveInstallationMetadata(metadata: InstallationMetadata | 
         console.error('Skipping installation-metadata write: settings.json is unreadable (left unchanged).');
         return;
     }
-    // Nor when the load just failed to back it up before migrating: writing would put
-    // the migration over it with no copy of the original
+    // Nor when the load just failed to back it up before rewriting: writing would
+    // put the new settings over it with no copy of the original
     if (getConfigLoadNotice() !== null) {
         console.error('Skipping installation-metadata write: settings.json could not be backed up before migrating (left unchanged).');
         return;
     }
 
-    const settingsWithVersion: Settings & { version: number } = {
+    const withMetadata: Settings & { version: number } = {
         ...settings,
         version: CURRENT_VERSION
     };
 
     if (metadata) {
-        settingsWithVersion.installation = metadata;
+        withMetadata.installation = metadata;
     } else {
-        delete settingsWithVersion.installation;
+        delete withMetadata.installation;
     }
 
-    await writeSettingsJson(settingsWithVersion, paths);
+    await writeSettingsJson(settingsForWrite(withMetadata), paths);
 }

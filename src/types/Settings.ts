@@ -143,6 +143,10 @@ export const SettingsSchema = z.object({
         continueThemeAcrossLines: false
     }),
     offHours: OffHoursConfigSchema.default(DEFAULT_OFF_HOURS),
+    // True when `lines` was saved as a deliberate customization. Marks it so a
+    // later app default is never mistaken for an old default and cleaned up.
+    // Only ever written alongside a non-default `lines`; absent from defaults.
+    customLayout: z.boolean().optional(),
     updatemessage: z.object({
         message: z.string().nullable().optional(),
         remaining: z.number().nullable().optional()

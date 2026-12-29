@@ -69,3 +69,8 @@ README.md https://www.npmjs.com/package/ccstatusline-usage
 src/utils/five-hour-plan.ts export function observeFiveHourPlan
 src/widgets/ApiUsage.tsx observeFiveHourPlan
 src/widgets/ApiUsage.tsx cycle-five-hour-mode
+
+# Default layout upgrade (v2.5.16)
+src/utils/config.ts settingsForWrite(
+src/utils/config.ts stripLegacyDefaultLayout(
+src/types/Settings.ts customLayout
